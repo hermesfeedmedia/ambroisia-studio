@@ -2,6 +2,7 @@
 python studio/connexions.py [--sans-kaggle-gpu]     N'affiche jamais une cle : le journal du depot est public."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -76,32 +77,40 @@ def kaggle(gpu: bool) -> None:
     if c == 0 and ("running" in bas or "queued" in bas):
         note("Blender sur Kaggle", True, "calcul en cours, relancer ce test dans quelques minutes pour lire le resultat")
         return
-    if c or not ("complete" in bas or "error" in bas):
-        d = tempfile.mkdtemp()
-        shutil.copy(os.path.join(ICI, "kaggle_essai", "essai.py"), d)
-        with open(os.path.join(d, "kernel-metadata.json"), "w") as f:
-            json.dump({"id": f"{moi}/{nom}", "title": nom, "code_file": "essai.py", "language": "python", "kernel_type": "script", "is_private": "true",
-                       "enable_gpu": "true", "enable_internet": "true", "machine_shape": "NvidiaTeslaT4", "dataset_sources": [], "competition_sources": [], "kernel_sources": []}, f)
-        c, t = commande("kaggle", "kernels", "push", "-p", d)
-        if c or "error" in t.lower():
-            note("Blender sur Kaggle", False, "envoi refuse : " + t[-300:])
-            return
-        note("Blender sur Kaggle", True, "essai envoye, relancer ce test dans une dizaine de minutes pour lire le resultat")
-        return
     s = os.path.join(os.getcwd(), "essai_kaggle")
     os.makedirs(s, exist_ok=True)
-    commande("kaggle", "kernels", "output", f"{moi}/{nom}", "-p", s, limite=300)
-    p = os.path.join(s, "resultat.json")
-    if not os.path.exists(p):
-        note("Blender sur Kaggle", False, "pas de resultat, etat : " + etat[-200:])
-        for n in os.listdir(s):
+    r = {}
+    if c == 0 and ("complete" in bas or "error" in bas):
+        commande("kaggle", "kernels", "output", f"{moi}/{nom}", "-p", s, limite=300)
+        for n in sorted(os.listdir(s)):
             if n.endswith(".log"):
                 with open(os.path.join(s, n), encoding="utf-8", errors="replace") as f:
-                    print(f.read()[-3000:])
+                    print(f.read()[-6000:], flush=True)
+        p = os.path.join(s, "resultat.json")
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as f:
+                r = json.load(f)
+    source = os.path.join(ICI, "kaggle_essai", "essai.py")
+    with open(source, encoding="utf-8") as f:
+        version = int(re.search(r"^VERSION = (\d+)", f.read(), re.M).group(1))
+    if r.get("version") == version and "erreur" not in r:
+        note("Blender sur Kaggle", r["moteur"] != "processeur", f"{r['moteur']}, {len(r['cartes'])} carte(s) {', '.join(r['cartes'])}, {r['secondes']} s par image, installation {r['installation']} s")
         return
-    with open(p) as f:
-        r = json.load(f)
-    note("Blender sur Kaggle", r["moteur"] != "processeur", f"{r['moteur']}, {len(r['cartes'])} carte(s) {', '.join(r['cartes'])}, {r['secondes']} s par image")
+    # Pas encore de resultat pour cette version, ou une panne : on montre la panne et on renvoie l'essai.
+    panne = " ".join(str(r.get("erreur", "")).replace("|", "/").split())
+    d = tempfile.mkdtemp()
+    shutil.copy(source, d)
+    with open(os.path.join(d, "kernel-metadata.json"), "w") as f:
+        json.dump({"id": f"{moi}/{nom}", "title": nom, "code_file": "essai.py", "language": "python", "kernel_type": "script", "is_private": "true",
+                   "enable_gpu": "true", "enable_internet": "true", "machine_shape": "NvidiaTeslaT4", "dataset_sources": [], "competition_sources": [], "kernel_sources": []}, f)
+    c, t = commande("kaggle", "kernels", "push", "-p", d)
+    print(t, flush=True)
+    if c or "error" in t.lower():
+        note("Blender sur Kaggle", False, "envoi refuse : " + " ".join(t[-300:].split()))
+    elif panne:
+        note("Blender sur Kaggle", False, "panne : " + panne + " (essai renvoye)")
+    else:
+        note("Blender sur Kaggle", True, "essai envoye, relancer ce test dans une dizaine de minutes pour lire le resultat")
 
 
 def main() -> int:
