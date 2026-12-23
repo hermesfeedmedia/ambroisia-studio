@@ -113,14 +113,18 @@ def kaggle(gpu: bool) -> None:
         note("Blender sur Kaggle", True, "essai envoye, relancer ce test dans une dizaine de minutes pour lire le resultat")
 
 
+def resume(titre: str) -> None:
+    p = os.environ.get("GITHUB_STEP_SUMMARY")
+    if p:
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"## {titre}\n\n| Service | Etat | Detail |\n|---|---|---|\n" + "".join(f"| {n} | {'OK' if ok else 'ECHEC'} | {d} |\n" for n, ok, d in BILAN))
+
+
 def main() -> int:
     r2()
     modal()
     kaggle("--sans-kaggle-gpu" not in sys.argv)
-    resume = os.environ.get("GITHUB_STEP_SUMMARY")
-    if resume:
-        with open(resume, "a", encoding="utf-8") as f:
-            f.write("## Connexions du studio\n\n| Service | Etat | Detail |\n|---|---|---|\n" + "".join(f"| {n} | {'OK' if ok else 'ECHEC'} | {d} |\n" for n, ok, d in BILAN))
+    resume("Connexions du studio")
     return 0 if all(ok for _, ok, _ in BILAN) else 1
 
 
