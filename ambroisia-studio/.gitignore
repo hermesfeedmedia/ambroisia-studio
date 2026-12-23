@@ -1,0 +1,22 @@
+# Depot public : aucun modele, aucune voix, aucun rendu, aucune cle.
+*.blend
+*.blend1
+*.fbx
+*.bvh
+*.glb
+*.gltf
+*.obj
+*.npz
+*.npy
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.webp
+*.png
+*.jpg
+*.env
+.env*
+kaggle.json
+essai_kaggle/
+__pycache__/
