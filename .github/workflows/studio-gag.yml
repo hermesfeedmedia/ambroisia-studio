@@ -1,0 +1,45 @@
+# Studio en ligne : calcule un gag sur Kaggle et depose la video sur R2. Un premier lancement envoie, un second lit le resultat.
+name: Studio - gag
+
+on:
+  workflow_dispatch:
+    inputs:
+      gag:
+        description: Nom du gag
+        type: choice
+        options: [toilettes, panier]
+        default: toilettes
+      largeur:
+        description: Largeur de l'image
+        type: choice
+        options: ['1080', '720', '360']
+        default: '1080'
+      relancer:
+        description: Relancer apres une panne
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  gag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -q boto3 kaggle==2.2.6
+      - name: Envoyer le gag ou lire le resultat
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GAG: ${{ inputs.gag }}
+          LARGEUR: ${{ inputs.largeur }}
+          RELANCER: ${{ inputs.relancer }}
+        run: python studio/gag.py
