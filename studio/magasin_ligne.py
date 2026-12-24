@@ -23,9 +23,10 @@ from connexions import BUCKET, commande, manque, note, resume
 
 PLAFOND = 3            # objets 3D calcules par lancement
 PLAFOND_MOIS = 40      # par mois civil : 5 a 9 $ de Modal, sur les 30 $ gratuits partages avec la voix
-ESSAIS = 2             # un seul nouvel essai
-STYLE = {"objet": "single object, centered, full object visible, three-quarter front view, plain light grey background, soft even studio light, realistic materials, muted natural colours, no text, no logo, no people. ",
-         "toile": "wide establishing view, painted film backdrop, soft focus, eye-level horizon in the middle, warm natural colours, no text, no logo, no people. "}
+ESSAIS = 2             # un seul nouvel essai pour la 3D
+IMAGES = 5             # dessins tentes avant de renoncer : une image coute environ 60 unites sur 10 000 par jour
+STYLE = {"objet": ". Single object, centered, full object visible, three-quarter front view, plain light grey background, soft even studio light, realistic materials, muted natural colours, smooth unmarked surfaces.",
+         "toile": ". Wide establishing view, painted film backdrop, soft focus, eye-level horizon in the middle, warm natural colours, empty deserted scenery, plain bare walls."}
 NATURES, PLACES, ROLES = ("siege", "table", "tenu", "porte", "vehicule", "lumiere", "decor"), ("sol", "sur", "mur", "plafond", "main", "corps", "pied"), ("heros", "meuble", "accessoire", "ornement")
 DEFAUTS = ["texte", "logo_ou_marque", "personne_reelle_ou_personnage_connu", "humain", "plusieurs_objets", "objet_coupe", "mauvais_sujet", "piece_cassee"]
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ce_que_je_vois", "defauts"],
@@ -36,8 +37,16 @@ class Refus(Exception):
     """L'element ne convient pas. Un autre essai peut reussir."""
 
 
+class SansImage(Refus):
+    """Aucun dessin acceptable : inutile de passer a la 3D."""
+
+
 class Arret(Exception):
     """Un service manque : inutile d'insister, et rien ne doit etre depense."""
+
+
+class AvantCarte(Arret):
+    """La 3D s'est arretee avant tout calcul : rien n'a ete depense."""
 
 
 def peindre(texte: str) -> bytes:
@@ -58,7 +67,7 @@ def peindre(texte: str) -> bytes:
             motif = motif.replace(os.environ[c].strip(), "***")
         cle = bool(nums & {6003, 6103, 6111, 7003, 9106, 9109, 10000, 10001})      # cle ou compte mal ecrit : un autre dessin n'y changera rien
         raise (Refus if e.code == 400 and not cle else Arret)(f"image refusee par Cloudflare (code {e.code}) : " + re.sub(r"[^\w .,;:'()*-]", " ", motif)[:200]) from None
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         raise Arret(f"image : {type(e).__name__}") from None
 
 
@@ -76,7 +85,9 @@ def regarder(image: bytes, x: dict, quoi: str) -> None:
     except (modeles.Panne, KeyError, TypeError, AttributeError) as e:
         raise Arret(f"aucun regard disponible ({type(e).__name__})") from None
     if d:
-        raise Refus("vu sur l'image : " + ", ".join(d))
+        e = Refus("vu sur l'image : " + ", ".join(d))
+        e.vu = str(r.get("ce_que_je_vois", ""))[:300]
+        raise e
 
 
 def sculpter(d: str, image: str, glb: str, graine: int) -> float:
@@ -84,8 +95,10 @@ def sculpter(d: str, image: str, glb: str, graine: int) -> float:
         os.rename(glb, glb + ".vieux")
     c, t = commande("modal", "run", os.path.join(d, "trellis2_modal.py"), "--image", image, "--out", glb, "--resolution", "1024", "--faces", "200000", "--texture", "2048", "--seed", str(graine), limite=2400)
     if c or not os.path.exists(glb):
+        # trellis2_modal.py ecrit « Acces Hugging Face OK » juste avant d'appeler la carte. Sans cette ligne, et hors delai depasse (sortie coupee), rien n'a tourne.
+        sorte = Arret if "Acces Hugging Face OK" in t or c <= 0 or t == "TimeoutExpired" else AvantCarte
         propre = [z for z in t.splitlines() if "Arret avant GPU" in z or "Error" in z or "ECHEC" in z]
-        raise Arret("TRELLIS : " + (re.sub(r"[^\w .,:'()-]", " ", propre[-1])[:160] if propre else f"code {c}"))
+        raise sorte("TRELLIS : " + (re.sub(r"[^\w .,:'()-]", " ", propre[-1])[:160] if propre else f"code {c}"))
     try:
         with open(glb[:-4] + ".json", encoding="utf-8") as f:
             return float(json.load(f).get("seconds", 0))
@@ -180,6 +193,22 @@ def completer(x: dict) -> dict:
     return x
 
 
+def dessiner(x: dict, r: Reserve) -> tuple:
+    """Dessine jusqu'a une image acceptee. Les refusees restent sur R2 (magasin/images_refusees/), pour voir qui se trompe : le peintre ou le regard."""
+    vus, dernier = [], None
+    for k in range(1, IMAGES + 1):
+        im = peindre(x["texte"] + STYLE[x["genre"]])
+        try:
+            regarder(im, x, "the freshly painted reference image")
+            return im, k
+        except Refus as e:
+            dernier = e
+            vus.append({"image": k, "motif": str(e), "vu": getattr(e, "vu", "")})
+            r.c.put_object(Bucket=BUCKET, Key=f"magasin/images_refusees/{x['id']}_{k}.jpg", Body=im)
+            r.ecrire(f"images_refusees/{x['id']}.json", vus)
+    raise SansImage(f"{IMAGES} images refusees, la derniere : {dernier}")
+
+
 def fabriquer(x: dict, d: str, r: Reserve, compte: dict, etat: dict) -> str:
     """Un element, deux essais au plus. Rend ce qui a ete fait ; leve Refus ou Arret."""
     base = int(hashlib.sha256(x["id"].encode()).hexdigest()[:6], 16)
@@ -187,15 +216,14 @@ def fabriquer(x: dict, d: str, r: Reserve, compte: dict, etat: dict) -> str:
     for essai in range(ESSAIS):
         try:
             t0, graine = time.time(), base + 101 * essai
-            im = peindre(STYLE[x["genre"]] + x["texte"])
-            regarder(im, x, "the freshly painted reference image")
+            im, k = dessiner(x, r)
             p = os.path.join(d, x["id"] + ".jpg")
             with open(p, "wb") as f:
                 f.write(im)
             if x["genre"] == "toile":
                 r.c.upload_file(p, BUCKET, f"magasin/toiles/{x['id']}.jpg")
                 r.ecrire(f"toiles/{x['id']}.json", {"id": x["id"], "nom_en": x["texte"]})
-                return f"toile rangee, essai {essai + 1}, {time.time() - t0:.0f} s"
+                return f"toile rangee, image {k}, {time.time() - t0:.0f} s"
             r.c.upload_file(p, BUCKET, f"magasin/images/{x['id']}.jpg")
             if etat["faits"] >= PLAFOND:
                 raise Arret("image faite ; objet 3D au prochain lancement (plafond du lancement atteint)")
@@ -205,7 +233,13 @@ def fabriquer(x: dict, d: str, r: Reserve, compte: dict, etat: dict) -> str:
             compte["objets"] += 1
             r.ecrire("depenses.json", etat["depenses"])       # compte avant de lancer : une panne ne doit pas cacher une depense
             g = os.path.join(d, x["id"] + ".glb")
-            s = sculpter(d, p, g, graine)
+            try:
+                s = sculpter(d, p, g, graine)
+            except AvantCarte:                                # rien n'a tourne : l'objet ne compte ni dans le lancement ni dans le mois
+                etat["faits"] -= 1
+                compte["objets"] -= 1
+                r.ecrire("depenses.json", etat["depenses"])
+                raise
             compte["secondes"] = round(compte["secondes"] + s, 1)
             r.ecrire("depenses.json", etat["depenses"])
             dos, fiche = alleger(d, x, g)
@@ -216,7 +250,9 @@ def fabriquer(x: dict, d: str, r: Reserve, compte: dict, etat: dict) -> str:
             i = r.lire("objets/index.json", {"v": 1, "objets": {}})
             i["objets"][x["id"]] = {k: v for k, v in fiche.items() if k not in ("v", "fidelite", "secondes", "controle")}
             r.ecrire("objets/index.json", i)
-            return f"objet range, essai {essai + 1}, {s:.0f} s de carte, {(time.time() - t0) / 60:.1f} min en tout, {fiche['triangles']} triangles, {fiche['octets'] / 1e6:.1f} Mo"
+            return f"objet range, essai {essai + 1}, image {k}, {s:.0f} s de carte, {(time.time() - t0) / 60:.1f} min en tout, {fiche['triangles']} triangles, {fiche['octets'] / 1e6:.1f} Mo"
+        except SansImage:
+            raise
         except Refus as e:
             dernier = e
     raise dernier
