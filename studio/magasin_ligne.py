@@ -48,7 +48,16 @@ def peindre(texte: str, graine: int) -> bytes:
         with urllib.request.urlopen(q, timeout=120) as r:
             return base64.b64decode(json.load(r)["result"]["image"])
     except urllib.error.HTTPError as e:
-        raise (Refus if e.code == 400 else Arret)(f"image refusee par Cloudflare (code {e.code})") from None
+        try:                                      # le motif de Cloudflare : son numero et son texte, jamais une cle
+            m = json.loads(e.read().decode("utf-8", "replace"))["errors"]
+            m = [k for z in m for k in [z] + (z.get("error_chain") or [])]
+            nums, motif = {int(k.get("code", 0)) for k in m}, " ; ".join(f"{k.get('code')} {k.get('message')}" for k in m)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            nums, motif = set(), "motif illisible"
+        for c in ("CLOUDFLARE_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID"):
+            motif = motif.replace(os.environ[c].strip(), "***")
+        cle = bool(nums & {6003, 6103, 6111, 7003, 9106, 9109, 10000, 10001})      # cle ou compte mal ecrit : un autre dessin n'y changera rien
+        raise (Refus if e.code == 400 and not cle else Arret)(f"image refusee par Cloudflare (code {e.code}) : " + re.sub(r"[^\w .,;:'()*-]", " ", motif)[:200]) from None
     except (OSError, ValueError, KeyError) as e:
         raise Arret(f"image : {type(e).__name__}") from None
 
