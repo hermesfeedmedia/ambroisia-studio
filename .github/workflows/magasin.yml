@@ -1,0 +1,46 @@
+name: Magasin
+run-name: Magasin (${{ inputs.liste }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      liste:
+        description: "Nom de la liste (installer, cafe...)"
+        required: true
+        default: installer
+
+permissions:
+  contents: read
+
+concurrency:
+  group: magasin
+  cancel-in-progress: false
+
+jobs:
+  magasin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxrender1 libxi6 libxkbcommon0 libsm6 libice6 libgl1 libegl1 libxxf86vm1 libxfixes3
+          pip install -q boto3 modal bpy==5.3.1 fast-simplification xatlas scipy opencv-python-headless
+
+      - name: Fabriquer
+        env:
+          LISTE: ${{ inputs.liste }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_AI_TOKEN: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: python studio/magasin_ligne.py
