@@ -13,14 +13,16 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import zipfile
 
 import gag
-from connexions import BUCKET, commande, manque, note, resume
+from connexions import BUCKET, manque, note, resume
 
+SUR_CARTE = "Acces Hugging Face OK"
 PLAFOND = 3            # objets 3D calcules par lancement
 PLAFOND_MOIS = 8      # par mois civil. Accord de LH du 24/12 : jamais au-dela des 30 $ gratuits de Modal, partages avec la voix. Au pire (30 min de H100) 8 calculs = 17 $, et la voix a pris 9 $ en decembre ; a relever quand le cout reel est mesure
 ESSAIS = 2             # un seul nouvel essai pour la 3D
@@ -90,20 +92,52 @@ def regarder(image: bytes, x: dict, quoi: str) -> None:
         raise e
 
 
-def sculpter(d: str, image: str, glb: str, graine: int) -> float:
+def chronometrer(*a: str, limite: int = 2400) -> tuple:
+    """Lance la commande et rend (code, texte, secondes de carte). trellis2_modal.py ecrit SUR_CARTE juste avant d'appeler la carte : le chrono part a cette ligne et s'arrete a la fin.
+    C'est un peu plus que la facture (l'attente d'une carte libre est comprise), jamais moins. None : la carte n'a pas ete appelee."""
+    L, depart = [], [None]
+    try:
+        p = subprocess.Popen(a, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    except OSError as e:
+        return 1, type(e).__name__, None
+
+    def ecouter():
+        for z in p.stdout:
+            L.append(z)
+            if SUR_CARTE in z and depart[0] is None:
+                depart[0] = time.time()
+
+    f = threading.Thread(target=ecouter, daemon=True)
+    f.start()
+    try:
+        c = p.wait(timeout=limite)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        c = -9
+        L.append("\nTimeoutError: delai depasse")
+    fin = time.time()
+    f.join(5)
+    return c, "".join(L).strip(), None if depart[0] is None else round(max(0., fin - depart[0]), 1)
+
+
+def sculpter(d: str, image: str, glb: str, graine: int) -> tuple:
+    """Rend (secondes de carte chronometrees, details ecrits par TRELLIS). En cas d'echec, l'erreur porte les secondes deja prises."""
     if os.path.exists(glb):
         os.rename(glb, glb + ".vieux")
-    c, t = commande("modal", "run", os.path.join(d, "trellis2_modal.py"), "--image", image, "--out", glb, "--resolution", "1024", "--faces", "200000", "--texture", "2048", "--seed", str(graine), limite=2400)
+    c, t, carte = chronometrer("modal", "run", os.path.join(d, "trellis2_modal.py"), "--image", image, "--out", glb, "--resolution", "1024", "--faces", "200000", "--texture", "2048", "--seed", str(graine), limite=2400)
     if c or not os.path.exists(glb):
-        # trellis2_modal.py ecrit « Acces Hugging Face OK » juste avant d'appeler la carte. Sans cette ligne, et hors delai depasse (sortie coupee), rien n'a tourne.
-        sorte = Arret if "Acces Hugging Face OK" in t or c <= 0 or t == "TimeoutExpired" else AvantCarte
+        # Sans la ligne SUR_CARTE, rien n'a tourne ; sauf si le programme a ete coupe (code negatif) : dans le doute, il compte.
         propre = [z for z in t.splitlines() if "Arret avant GPU" in z or "Error" in z or "ECHEC" in z]
-        raise sorte("TRELLIS : " + (re.sub(r"[^\w .,:'()-]", " ", propre[-1])[:160] if propre else f"code {c}"))
+        e = (AvantCarte if carte is None and c >= 0 else Arret)("TRELLIS : " + (re.sub(r"[^\w .,:'()-]", " ", propre[-1])[:160] if propre else f"code {c}"))
+        e.secondes = carte or 0.
+        raise e
     try:
         with open(glb[:-4] + ".json", encoding="utf-8") as f:
-            return float(json.load(f).get("seconds", 0))
-    except (OSError, ValueError):
-        return 0.
+            m = json.load(f)
+        return carte if carte is not None else float(m.get("seconds", 0)), {k: m[k] for k in ("seconds", "chargement", "gpu") if k in m}
+    except (OSError, ValueError, TypeError):
+        return carte or 0., {}
 
 
 def alleger(d: str, x: dict, glb: str) -> tuple:
@@ -209,6 +243,12 @@ def dessiner(x: dict, r: Reserve) -> tuple:
     raise SansImage(f"{IMAGES} images refusees, la derniere : {dernier}")
 
 
+def compter(compte: dict, qui: str, secondes: float, fin: str, details: dict) -> None:
+    """Le total du mois, et une ligne par calcul : c'est elle qui dira le vrai cout, avec la carte employee."""
+    compte["secondes"] = round(compte.get("secondes", 0.) + secondes, 1)
+    compte.setdefault("calculs", []).append({"id": qui, "le": f"{datetime.datetime.now():%Y-%m-%d %H:%M}", "secondes": round(secondes, 1), "fin": fin, **({"trellis": details} if details else {})})
+
+
 def fabriquer(x: dict, d: str, r: Reserve, compte: dict, etat: dict) -> str:
     """Un element, deux essais au plus. Rend ce qui a ete fait ; leve Refus ou Arret."""
     base = int(hashlib.sha256(x["id"].encode()).hexdigest()[:6], 16)
@@ -234,13 +274,17 @@ def fabriquer(x: dict, d: str, r: Reserve, compte: dict, etat: dict) -> str:
             r.ecrire("depenses.json", etat["depenses"])       # compte avant de lancer : une panne ne doit pas cacher une depense
             g = os.path.join(d, x["id"] + ".glb")
             try:
-                s = sculpter(d, p, g, graine)
+                s, details = sculpter(d, p, g, graine)
             except AvantCarte:                                # rien n'a tourne : l'objet ne compte ni dans le lancement ni dans le mois
                 etat["faits"] -= 1
                 compte["objets"] -= 1
                 r.ecrire("depenses.json", etat["depenses"])
                 raise
-            compte["secondes"] = round(compte["secondes"] + s, 1)
+            except Arret as e:                                # panne sur la carte : le temps pris est ecrit, meme sans objet
+                compter(compte, x["id"], getattr(e, "secondes", 0.), "panne", {})
+                r.ecrire("depenses.json", etat["depenses"])
+                raise
+            compter(compte, x["id"], s, "calcule", details)
             r.ecrire("depenses.json", etat["depenses"])
             dos, fiche = alleger(d, x, g)
             with open(os.path.join(dos, x["id"] + ".jpg"), "rb") as f:
@@ -319,7 +363,7 @@ def main() -> int:
             pannes += 1
             note(qui, False, type(e).__name__)
     r.ecrire("refus.json", refus)
-    note("Depense du mois", True, f"{compte['objets']} objets 3D sur {PLAFOND_MOIS}, {compte['secondes'] / 60:.0f} min de carte")
+    note("Depense du mois", True, f"{compte['objets']} objets 3D sur {PLAFOND_MOIS}, {compte['secondes'] / 60:.1f} min de carte")
     return 1 if pannes else 0
 
 
