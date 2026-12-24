@@ -1,5 +1,5 @@
 name: Magasin
-run-name: Magasin (${{ inputs.liste }})
+run-name: Magasin (${{ inputs.liste || github.event.head_commit.message }})
 
 on:
   workflow_dispatch:
@@ -8,6 +8,8 @@ on:
         description: "Nom de la liste (installer, cafe...)"
         required: true
         default: installer
+  push:                                # demande posee par scripts/agents/lancer.py
+    paths: [lancer/magasin.txt]
 
 permissions:
   contents: read
@@ -34,7 +36,7 @@ jobs:
 
       - name: Fabriquer
         env:
-          LISTE: ${{ inputs.liste }}
+          CHOIX: ${{ inputs.liste }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_AI_TOKEN: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -43,4 +45,6 @@ jobs:
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-        run: python studio/magasin_ligne.py
+        run: |
+          if [ -z "$CHOIX" ]; then read -r CHOIX _ < lancer/magasin.txt; fi
+          LISTE="$CHOIX" python studio/magasin_ligne.py

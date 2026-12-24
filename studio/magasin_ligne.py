@@ -22,7 +22,7 @@ import gag
 from connexions import BUCKET, commande, manque, note, resume
 
 PLAFOND = 3            # objets 3D calcules par lancement
-PLAFOND_MOIS = 40      # par mois civil : 5 a 9 $ de Modal, sur les 30 $ gratuits partages avec la voix
+PLAFOND_MOIS = 12      # par mois civil. Accord de LH du 24/12 : jamais au-dela des 30 $ gratuits de Modal, partages avec la voix. Au pire (30 min de H100) 12 calculs = 26 $ ; a relever quand le cout reel est mesure
 ESSAIS = 2             # un seul nouvel essai pour la 3D
 IMAGES = 5             # dessins tentes avant de renoncer : une image coute environ 60 unites sur 10 000 par jour
 STYLE = {"objet": ". Single object, centered, full object visible, three-quarter front view, plain light grey background, soft even studio light, realistic materials, muted natural colours, smooth unmarked surfaces.",

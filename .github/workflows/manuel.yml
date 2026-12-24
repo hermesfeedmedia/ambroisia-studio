@@ -1,5 +1,5 @@
 name: Studio - manuel
-run-name: Essai (${{ inputs.nom }})
+run-name: Essai (${{ inputs.nom || github.event.head_commit.message }})
 
 on:
   workflow_dispatch:
@@ -12,6 +12,8 @@ on:
         options:
           - manuel
           - dix
+  push:                                # demande posee par scripts/agents/lancer.py
+    paths: [lancer/manuel.txt]
 
 permissions:
   contents: read
@@ -35,10 +37,13 @@ jobs:
 
       - name: Essayer le manuel sur un petit modele
         env:
-          NOM: ${{ inputs.nom }}
+          CHOIX: ${{ inputs.nom }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-        run: python studio/auteur_ligne.py
+        run: |
+          if [ -z "$CHOIX" ]; then read -r CHOIX _ < lancer/manuel.txt; fi
+          case "$CHOIX" in manuel|dix) ;; *) echo "essai inconnu"; exit 1 ;; esac
+          NOM="$CHOIX" python studio/auteur_ligne.py
