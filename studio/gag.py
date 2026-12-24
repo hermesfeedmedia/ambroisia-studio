@@ -10,6 +10,13 @@ import tempfile
 from connexions import BILAN, BUCKET, ICI, commande, manque, note, resume
 
 
+def client_r2():
+    import boto3
+    from botocore.config import Config
+    return boto3.client("s3", endpoint_url=f"https://{os.environ['CLOUDFLARE_ACCOUNT_ID'].strip()}.r2.cloudflarestorage.com", region_name="auto", config=Config(signature_version="s3v4"),
+                        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"].strip(), aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"].strip())
+
+
 def main() -> int:
     gag, largeur = os.environ.get("GAG", "toilettes").strip(), os.environ.get("LARGEUR", "1080").strip()
     images = os.environ.get("IMAGES", "").strip() or "tout"
@@ -20,14 +27,17 @@ def main() -> int:
     if m:
         note("Secrets", False, "absents : " + ", ".join(m))
         return 1
-    import boto3
-    from botocore.config import Config
-    c3 = boto3.client("s3", endpoint_url=f"https://{os.environ['CLOUDFLARE_ACCOUNT_ID'].strip()}.r2.cloudflarestorage.com", region_name="auto", config=Config(signature_version="s3v4"),
-                      aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"].strip(), aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"].strip())
+    c3 = client_r2()
     fichiers = {o["Key"][5:]: o["ETag"] for o in c3.list_objects_v2(Bucket=BUCKET, Prefix="gags/").get("Contents", []) if not o["Key"].endswith("/")}
-    if gag + ".py" not in fichiers:
-        note("Gag", False, f"gags/{gag}.py absent de R2 ; presents : {', '.join(sorted(fichiers)) or 'aucun'}")
+    # Deux sortes de gags : un script fait main (toilettes.py) ou une fiche ecrite par l'auteur automatique (fiches/jaws.json).
+    fiche = f"fiches/{gag}.json"
+    if gag + ".py" not in fichiers and not (fiche in fichiers and "moteur.py" in fichiers):
+        note("Gag", False, f"{gag} absent de R2 ; presents : {', '.join(sorted(fichiers)) or 'aucun'}")
         return 1
+    if fiche in fichiers:
+        script, args, fichiers = "moteur.py", ["fiche=" + fiche], {n: e for n, e in fichiers.items() if n in ("moteur.py", "atelier.py", fiche)}
+    else:
+        script, args, fichiers = gag + ".py", [], {n: e for n, e in fichiers.items() if not n.startswith("fiches/")}
     with open(os.path.join(ICI, "kaggle_gag", "tache.py"), encoding="utf-8") as f:
         tache = f.read()
     ident = hashlib.sha256(json.dumps([tache, sorted(fichiers.items()), gag, largeur, images]).encode()).hexdigest()[:16]
@@ -52,7 +62,7 @@ def main() -> int:
         if os.environ.get("RELANCER", "") != "true":
             note(f"Gag {gag}", False, "panne : " + " ".join(r["erreur"].replace("|", "/").split()) + " ; cocher Relancer pour recommencer")
             return 1
-    ordre = {"id": ident, "gag": gag, "largeur": largeur, "echantillons": 32 if largeur == "1080" else 24, "images": images, "heures_max": 3,
+    ordre = {"id": ident, "gag": gag, "script": script, "args": args, "largeur": largeur, "echantillons": 32 if largeur == "1080" else 24, "images": images, "heures_max": 3,
              "entrees": {n: c3.generate_presigned_url("get_object", Params={"Bucket": BUCKET, "Key": "gags/" + n}, ExpiresIn=86400) for n in fichiers},
              "depot": c3.generate_presigned_url("put_object", Params={"Bucket": BUCKET, "Key": video}, ExpiresIn=86400)}
     d = tempfile.mkdtemp()

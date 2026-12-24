@@ -44,7 +44,7 @@ def calculer(python: str, images: str) -> list:
     for i in range(n):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(i), GAG_ASSETS=os.path.join(TRAVAIL, "assets"))
         j = open(os.path.join(TRAVAIL, f"journal{i}.txt"), "w")
-        lances.append((subprocess.Popen([python, os.path.join(TRAVAIL, ORDRE["gag"] + ".py"), images, f"l={ORDRE['largeur']}", f"ech={ORDRE['echantillons']}", f"images={ORDRE['images']}", f"part={i}/{n}"],
+        lances.append((subprocess.Popen([python, os.path.join(TRAVAIL, ORDRE["script"]), images, *ORDRE["args"], f"l={ORDRE['largeur']}", f"ech={ORDRE['echantillons']}", f"images={ORDRE['images']}", f"part={i}/{n}"],
                                         stdout=j, stderr=subprocess.STDOUT, env=env, cwd=TRAVAIL), j))
     fin = time.time() + 3600 * float(ORDRE["heures_max"])
     temps, codes = [], []
