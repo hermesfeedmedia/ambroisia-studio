@@ -1,0 +1,89 @@
+"""Ecrit un gag tout seul puis lance son calcul : anecdote (R2) -> Gemini et Groq -> fiche -> brouillon -> Kaggle -> video haute definition sur R2.
+NOM=jaws python studio/auteur_ligne.py      L'anecdote est dans gags/anecdotes/<nom>.json sur R2. Rien de prive n'est affiche.
+NOM=manuel : pas de gag, seulement l'essai du manuel (cuisine.py) sur un petit modele ; bilan dans auteur/manuel/ sur R2."""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+import gag
+from connexions import BUCKET, manque, note, resume
+
+
+def essai_manuel(c3, d: str) -> int:
+    """Le manuel tient-il avec un petit modele seul ? Aucun rendu : une quarantaine de questions."""
+    if not os.path.exists(os.path.join(d, "cuisine.py")) or not os.path.exists(os.path.join(d, "catalogue.json")):
+        note("Manuel", False, "gags/cuisine.py ou gags/catalogue.json absent de R2")
+        return 1
+    t = os.path.join(d, "travail")
+    an = sorted(glob.glob(os.path.join(d, "anecdotes", "*.json")) + glob.glob(os.path.join(d, "manuel", "essais", "*.json")))
+    p = subprocess.run([sys.executable, os.path.join(d, "cuisine.py"), "essai", t, *an], cwd=d, env=dict(os.environ, GAG_DISCRET="1", MODELES_SEUL=os.environ.get("MODELES_SEUL") or "gemini-3.5-flash-lite"), capture_output=True, text=True, errors="replace")
+    for racine, _, fs in os.walk(t):
+        for f in fs:
+            q = os.path.join(racine, f)
+            c3.upload_file(q, BUCKET, "auteur/manuel/" + os.path.relpath(q, t).replace(os.sep, "/"))
+    faits = len(glob.glob(os.path.join(t, "*", "paquet.json")))
+    note("Manuel", p.returncode == 0 and faits > 0, f"{faits} paquet(s) sur {len(an)} ; bilan : auteur/manuel/bilan.md" if not p.returncode else "panne : " + " ".join(p.stderr[-300:].replace("|", "/").split()))
+    return p.returncode or int(not faits)
+
+
+def main() -> int:
+    nom = os.environ.get("NOM", "").strip()
+    if not re.fullmatch(r"[a-z0-9_]{1,40}", nom):
+        note("Auteur", False, "nom non reconnu (lettres minuscules, chiffres, _)")
+        return 1
+    m = manque("CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "GEMINI_API_KEY", "GROQ_API_KEY")
+    if m:
+        note("Secrets", False, "absents : " + ", ".join(m))
+        return 1
+    c3, d = gag.client_r2(), tempfile.mkdtemp()
+    for o in c3.list_objects_v2(Bucket=BUCKET, Prefix="gags/").get("Contents", []):
+        n = o["Key"][5:]
+        if n and not n.endswith("/") and not n.startswith("assets/"):
+            q = os.path.join(d, n)
+            os.makedirs(os.path.dirname(q), exist_ok=True)
+            c3.download_file(BUCKET, o["Key"], q)
+    if nom == "manuel":
+        return essai_manuel(c3, d)
+    an = os.path.join(d, "anecdotes", nom + ".json")
+    if not os.path.exists(an) or not os.path.exists(os.path.join(d, "auteur.py")):
+        note("Auteur", False, f"gags/anecdotes/{nom}.json ou gags/auteur.py absent de R2")
+        return 1
+    t, vieux = os.path.join(d, "travail"), os.path.join(d, "anciens")
+    os.makedirs(vieux)
+    for o in c3.list_objects_v2(Bucket=BUCKET, Prefix="brouillons/").get("Contents", []):
+        c3.download_file(BUCKET, o["Key"], os.path.join(vieux, os.path.basename(o["Key"])))
+    code = subprocess.run([sys.executable, os.path.join(d, "auteur.py"), t, an], cwd=d, env=dict(os.environ, GAG_DISCRET="1", GAG_ANCIENS=vieux, BLENDER_PYTHON=sys.executable)).returncode
+    for racine, _, fs in os.walk(t):
+        for f in fs:
+            q = os.path.join(racine, f)
+            r = os.path.relpath(q, t).replace(os.sep, "/")
+            if f.endswith((".json", ".mp4")) or f == "planche.jpg":
+                c3.upload_file(q, BUCKET, f"auteur/{nom}/{r}")
+    with open(os.path.join(t, "journal.json"), encoding="utf-8") as f:
+        j = json.load(f)
+    qui = ", ".join(sorted({f"{a[0]} {a[1]}" for a in j.get("appels", [])}))
+    if code == 2:
+        note(f"Auteur {nom}", True, f"pas de gag assez bon : image d'archive ({len(j.get('appels', []))} appels, {qui})")
+        return 0
+    if code:
+        note(f"Auteur {nom}", False, " ".join(str(j.get("resultat", "panne"))[:500].replace("|", "/").split()))
+        return 1
+    c3.upload_file(os.path.join(t, "gag.json"), BUCKET, f"gags/fiches/{nom}.json")
+    c3.upload_file(os.path.join(t, "brouillon.mp4"), BUCKET, f"brouillons/{nom}.mp4")
+    p = os.path.join(d, "memoire_gags.json")
+    with open(p, encoding="utf-8") as f:
+        mem = [x for x in json.load(f) if x["nom"] != nom] + [j["resultat"]["empreinte"]]
+    c3.put_object(Bucket=BUCKET, Key="gags/memoire_gags.json", Body=json.dumps(mem, ensure_ascii=False, indent=1).encode())
+    note(f"Auteur {nom}", True, f"gag ecrit, note {j['resultat']['note']}/10, {len(j['appels'])} appels ({qui}) ; brouillon : auteur/{nom}/brouillon.mp4")
+    os.environ.update(GAG=nom, LARGEUR="1080", RELANCER="true")
+    return gag.main()
+
+
+if __name__ == "__main__":
+    code_ = main()
+    resume("Auteur automatique")
+    sys.exit(code_)
