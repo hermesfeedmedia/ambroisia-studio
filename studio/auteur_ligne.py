@@ -1,6 +1,7 @@
 """Ecrit un gag tout seul puis lance son calcul : anecdote (R2) -> Gemini et Groq -> fiche -> brouillon -> Kaggle -> video haute definition sur R2.
 NOM=jaws python studio/auteur_ligne.py      L'anecdote est dans gags/anecdotes/<nom>.json sur R2. Rien de prive n'est affiche.
-NOM=manuel : pas de gag, seulement l'essai du manuel (cuisine.py) sur un petit modele ; bilan dans auteur/manuel/ sur R2."""
+NOM=manuel : pas de gag, seulement l'essai du manuel (cuisine.py) sur un petit modele ; bilan dans auteur/manuel/ sur R2.
+NOM=dix : les dix anecdotes de gags/anecdotes a la suite, chaque gag entre en memoire (019-D) ; bilan dans auteur/dix/."""
 import glob
 import json
 import os
@@ -13,20 +14,20 @@ import gag
 from connexions import BUCKET, manque, note, resume
 
 
-def essai_manuel(c3, d: str) -> int:
+def essai_manuel(c3, d: str, mode: str = "manuel") -> int:
     """Le manuel tient-il avec un petit modele seul ? Aucun rendu : une quarantaine de questions."""
-    if not os.path.exists(os.path.join(d, "cuisine.py")) or not os.path.exists(os.path.join(d, "catalogue.json")):
-        note("Manuel", False, "gags/cuisine.py ou gags/catalogue.json absent de R2")
+    if not os.path.exists(os.path.join(d, "cuisine.py")) or not any(os.path.exists(os.path.join(d, x)) for x in ("index.json", "catalogue.json")):
+        note("Manuel", False, "gags/cuisine.py ou gags/index.json absent de R2")
         return 1
     t = os.path.join(d, "travail")
-    an = sorted(glob.glob(os.path.join(d, "anecdotes", "*.json")) + glob.glob(os.path.join(d, "manuel", "essais", "*.json")))
-    p = subprocess.run([sys.executable, os.path.join(d, "cuisine.py"), "essai", t, *an], cwd=d, env=dict(os.environ, GAG_DISCRET="1", MODELES_SEUL=os.environ.get("MODELES_SEUL") or "gemini-3.5-flash-lite"), capture_output=True, text=True, errors="replace")
+    an = sorted(glob.glob(os.path.join(d, "anecdotes", "*.json")) if mode == "dix" else glob.glob(os.path.join(d, "manuel", "essais", "*.json")))
+    p = subprocess.run([sys.executable, os.path.join(d, "cuisine.py"), "dix" if mode == "dix" else "essai", t, *an], cwd=d, env=dict(os.environ, GAG_DISCRET="1", MODELES_SEUL=os.environ.get("MODELES_SEUL") or "gemini-3.5-flash-lite"), capture_output=True, text=True, errors="replace")
     for racine, _, fs in os.walk(t):
         for f in fs:
             q = os.path.join(racine, f)
-            c3.upload_file(q, BUCKET, "auteur/manuel/" + os.path.relpath(q, t).replace(os.sep, "/"))
+            c3.upload_file(q, BUCKET, f"auteur/{mode}/" + os.path.relpath(q, t).replace(os.sep, "/"))
     faits = len(glob.glob(os.path.join(t, "*", "paquet.json")))
-    note("Manuel", p.returncode == 0 and faits > 0, f"{faits} paquet(s) sur {len(an)} ; bilan : auteur/manuel/bilan.md" if not p.returncode else "panne : " + " ".join(p.stderr[-300:].replace("|", "/").split()))
+    note("Manuel", p.returncode == 0 and faits > 0, f"{faits} paquet(s) sur {len(an)} ; bilan : auteur/{mode}/bilan.md" if not p.returncode else "panne : " + " ".join(p.stderr[-300:].replace("|", "/").split()))
     return p.returncode or int(not faits)
 
 
@@ -46,8 +47,8 @@ def main() -> int:
             q = os.path.join(d, n)
             os.makedirs(os.path.dirname(q), exist_ok=True)
             c3.download_file(BUCKET, o["Key"], q)
-    if nom == "manuel":
-        return essai_manuel(c3, d)
+    if nom in ("manuel", "dix"):
+        return essai_manuel(c3, d, nom)
     an = os.path.join(d, "anecdotes", nom + ".json")
     if not os.path.exists(an) or not os.path.exists(os.path.join(d, "auteur.py")):
         note("Auteur", False, f"gags/anecdotes/{nom}.json ou gags/auteur.py absent de R2")

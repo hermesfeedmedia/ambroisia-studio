@@ -1,8 +1,17 @@
 name: Studio - manuel
-run-name: Essai du manuel
+run-name: Essai (${{ inputs.nom }})
 
 on:
   workflow_dispatch:
+    inputs:
+      nom:
+        description: "Essai a lancer : manuel (cinq anecdotes), puis dix"
+        required: true
+        default: manuel
+        type: choice
+        options:
+          - manuel
+          - dix
 
 permissions:
   contents: read
@@ -14,7 +23,7 @@ concurrency:
 jobs:
   manuel:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
 
@@ -26,7 +35,7 @@ jobs:
 
       - name: Essayer le manuel sur un petit modele
         env:
-          NOM: manuel
+          NOM: ${{ inputs.nom }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
