@@ -40,9 +40,9 @@ class Arret(Exception):
     """Un service manque : inutile d'insister, et rien ne doit etre depense."""
 
 
-def peindre(texte: str, graine: int) -> bytes:
+def peindre(texte: str) -> bytes:
     q = urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CLOUDFLARE_ACCOUNT_ID'].strip()}/ai/run/@cf/black-forest-labs/flux-1-schnell",
-                               json.dumps({"prompt": texte[:2000], "steps": 6, "seed": graine}).encode(),
+                               json.dumps({"prompt": texte[:2000], "steps": 6}).encode(),      # Cloudflare refuse "seed" (vu le 24/12) : chaque image est differente
                                {"Authorization": "Bearer " + os.environ["CLOUDFLARE_AI_TOKEN"].strip(), "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(q, timeout=120) as r:
@@ -187,14 +187,14 @@ def fabriquer(x: dict, d: str, r: Reserve, compte: dict, etat: dict) -> str:
     for essai in range(ESSAIS):
         try:
             t0, graine = time.time(), base + 101 * essai
-            im = peindre(STYLE[x["genre"]] + x["texte"], graine)
+            im = peindre(STYLE[x["genre"]] + x["texte"])
             regarder(im, x, "the freshly painted reference image")
             p = os.path.join(d, x["id"] + ".jpg")
             with open(p, "wb") as f:
                 f.write(im)
             if x["genre"] == "toile":
                 r.c.upload_file(p, BUCKET, f"magasin/toiles/{x['id']}.jpg")
-                r.ecrire(f"toiles/{x['id']}.json", {"id": x["id"], "nom_en": x["texte"], "graine": graine})
+                r.ecrire(f"toiles/{x['id']}.json", {"id": x["id"], "nom_en": x["texte"]})
                 return f"toile rangee, essai {essai + 1}, {time.time() - t0:.0f} s"
             r.c.upload_file(p, BUCKET, f"magasin/images/{x['id']}.jpg")
             if etat["faits"] >= PLAFOND:
