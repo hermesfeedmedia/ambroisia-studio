@@ -12,7 +12,7 @@ import tempfile
 import gag
 from connexions import BUCKET, manque, note, resume
 
-DOSSIERS, IMAGES = 12, 6             # par lancement ; par dossier
+DOSSIERS, IMAGES = 12, 8             # par lancement ; par dossier
 TX = {"type": "string"}
 DEFAUT = {"image": {"type": "integer"}, "endroit": TX, "defaut": TX, "gravite": {"type": "string", "enum": ["bloquant", "a_corriger", "leger"]}}
 CHAMPS = {"ce_que_je_vois": TX, "defauts": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": list(DEFAUT), "properties": DEFAUT}},
