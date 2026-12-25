@@ -20,13 +20,25 @@ def essai_manuel(c3, d: str, mode: str = "manuel") -> int:
         note("Manuel", False, "gags/cuisine.py ou gags/index.json absent de R2")
         return 1
     t = os.path.join(d, "travail")
+    meca = os.path.exists(os.path.join(d, "chaine.txt"))          # la chaine des mecaniques emploie les grands modeles et reprend ce qu'un passage precedent a laisse
+    for o in c3.list_objects_v2(Bucket=BUCKET, Prefix=f"auteur/{mode}/").get("Contents", []) if meca else []:
+        n = o["Key"][len(f"auteur/{mode}/"):]
+        if n == "reserve.json" or n.endswith(("/etat.json", "/paquet.json")):
+            os.makedirs(os.path.dirname(os.path.join(t, n)), exist_ok=True)
+            c3.download_file(BUCKET, o["Key"], os.path.join(t, n))
+    env = dict(os.environ, GAG_DISCRET="1")
+    if not meca:
+        env["MODELES_SEUL"] = os.environ.get("MODELES_SEUL") or "gemini-3.5-flash-lite"
     an = sorted(glob.glob(os.path.join(d, "anecdotes", "*.json")) if mode == "dix" else glob.glob(os.path.join(d, "manuel", "essais", "*.json")))
-    p = subprocess.run([sys.executable, os.path.join(d, "cuisine.py"), "dix" if mode == "dix" else "essai", t, *an], cwd=d, env=dict(os.environ, GAG_DISCRET="1", MODELES_SEUL=os.environ.get("MODELES_SEUL") or "gemini-3.5-flash-lite"), capture_output=True, text=True, errors="replace")
+    p = subprocess.run([sys.executable, os.path.join(d, "cuisine.py"), "dix" if mode == "dix" else "essai", t, *an], cwd=d, env=env, capture_output=True, text=True, errors="replace")
     for racine, _, fs in os.walk(t):
         for f in fs:
             q = os.path.join(racine, f)
             c3.upload_file(q, BUCKET, f"auteur/{mode}/" + os.path.relpath(q, t).replace(os.sep, "/"))
     faits = len(glob.glob(os.path.join(t, "*", "paquet.json")))
+    if not p.returncode and not faits and glob.glob(os.path.join(t, "*", "etat.json")):          # quota du jour vide : rien n'est perdu, la prochaine demande reprend
+        note("Manuel", True, f"en attente du quota de demain ; relancer {mode} reprendra ou c'etait")
+        return 0
     note("Manuel", p.returncode == 0 and faits > 0, f"{faits} paquet(s) sur {len(an)} ; bilan : auteur/{mode}/bilan.md" if not p.returncode else "panne : " + " ".join(p.stderr[-300:].replace("|", "/").split()))
     return p.returncode or int(not faits)
 

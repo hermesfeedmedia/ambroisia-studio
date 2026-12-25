@@ -1,0 +1,38 @@
+name: Modeles
+run-name: Modeles
+
+# Une question a chaque modele gratuit, pour savoir lesquels repondent. Aucun modele payant, aucun secret Modal.
+on:
+  workflow_dispatch:
+  push:                                # demande posee par scripts/agents/lancer.py
+    paths: [lancer/modeles.txt]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: modeles
+  cancel-in-progress: false
+
+jobs:
+  modeles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - run: pip install -q boto3
+
+      - name: Essayer
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          python studio/modeles_ligne.py
