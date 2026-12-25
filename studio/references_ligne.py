@@ -24,7 +24,7 @@ from magasin_ligne import Arret, Refus, Reserve, completer
 AGENT = "AmbroisiaStudio/1.0 (https://github.com/hermesfeedmedia/ambroisia-studio; prop store references)"
 VIGNETTES, GARDEES, POIDS_PHOTO, POIDS_MODELE = 9, 4, 20_000_000, 80_000_000      # Groq n'accepte que 3 images par question : on lui montre les 3 premieres
 VIDES = {"the", "with", "and", "for", "from", "old", "vintage", "plain", "small", "large", "full", "size"}
-VERSION = 2            # 2 : tri par ce qui est vu, parties rattachees aux photos (la v1 a garde une machine a cafe horizontale pour une machine a colonne). Changer ce nombre refait les fiches
+VERSION = 3            # 2 : tri par ce qui est vu, parties rattachees aux photos (la v1 a garde une machine a cafe horizontale pour une machine a colonne). Changer ce nombre refait les fiches
 TX, NB = {"type": "string"}, {"type": "number"}
 VUE = {"numero": {"type": "integer"}, "vu": TX, "forme_generale": TX, "ressemble": {"type": "string", "enum": ["oui", "en_partie", "non"]}, "difference": TX}
 CHOIX = {"type": "object", "additionalProperties": False, "required": ["images", "modele_convient"],
@@ -42,6 +42,7 @@ def ouvrir(url: str, limite: int = POIDS_PHOTO) -> bytes:
     if not url.startswith("https://"):
         raise Refus("adresse refusee")
     for essai in range(3):
+        time.sleep(.6)                             # les services gratuits coupent ceux qui vont trop vite
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": AGENT}), timeout=60) as r:
                 b = r.read(limite + 1)
@@ -84,10 +85,16 @@ def brut(t) -> str:
 
 # ------------------------------------------------------------------ les quatre services. Chacun rend des photos : url, page, auteur, licence, licence_url, titre, service
 def commons(mots: str) -> list:
-    r = lire("https://commons.wikimedia.org/w/api.php", action="query", format="json", generator="search", gsrsearch=mots + " filetype:bitmap", gsrnamespace=6, gsrlimit=30, prop="imageinfo",
-             iiprop="url|size|mime|extmetadata", iiurlwidth=960)
+    pages = {}
+    for filtre in (" haslicense:unrestricted", " haslicense:attribution", ""):      # sans filtre, presque tout est CC BY-SA, donc refuse. Le filtre aide a trouver ; la licence est relue plus bas pour chaque image
+        if len(pages) >= 20:
+            break
+        r = lire("https://commons.wikimedia.org/w/api.php", action="query", format="json", generator="search", gsrsearch=mots + " filetype:bitmap" + filtre, gsrnamespace=6, gsrlimit=30, prop="imageinfo",
+                 iiprop="url|size|mime|extmetadata", iiurlwidth=960)
+        for p in sorted((r.get("query") or {}).get("pages", {}).values(), key=lambda p: p.get("index", 99)):
+            pages.setdefault(p.get("title"), p)
     L = []
-    for p in sorted((r.get("query") or {}).get("pages", {}).values(), key=lambda p: p.get("index", 99)):
+    for p in pages.values():
         i = (p.get("imageinfo") or [{}])[0]
         m = {k: brut(v.get("value")) for k, v in (i.get("extmetadata") or {}).items() if isinstance(v, dict)}
         if i.get("mime") not in ("image/jpeg", "image/png") or min(i.get("width", 0), i.get("height", 0)) < 500 or "personality" in m.get("Restrictions", "").lower():
@@ -235,6 +242,8 @@ def verifier(f: dict, x: dict, nb: int) -> dict:
         g["ecart_hauteur"] = round(r, 2)           # la hauteur demandee reste la bonne ; un grand ecart dit que la fiche decrit peut-etre autre chose
         g["taille_a_verifier"] = not .6 <= r <= 1.7
     t = re.sub(r"\s+", " ", str(f["texte_flux"])).strip()
+    if len(t) > 400:                               # trop bavard : on coupe a la derniere virgule ou au dernier point, la fiche reste bonne
+        t = t[:400][:max(t[:400].rfind(k) for k in (",", ".", " "))].rstrip(" ,.")
     if not 20 <= len(t) <= 400:
         raise Refus("fiche : texte de dessin trop court ou trop long")
     if re.search(r"[\"“”®™]|\b(logo|brand(ed)?|style of|inspired by)\b", t, re.I):
@@ -257,7 +266,7 @@ def empreinte(x: dict) -> str:
     return hashlib.sha256(json.dumps([VERSION, x["texte"], x.get("hauteur"), recherches(x)]).encode()).hexdigest()[:12]
 
 
-def photos(x: dict, pannes: dict) -> list:
+def photos(x: dict, pannes: dict, bilan: dict) -> list:
     """Jusqu'a VIGNETTES photos libres, les sans-condition d'abord, en alternant les services pour ne pas prendre neuf fois la meme salle."""
     L, vues = [], set()
     for q in recherches(x):
@@ -266,10 +275,15 @@ def photos(x: dict, pannes: dict) -> list:
             if pannes.get(nom, 0) >= 2:            # deux pannes de suite : ce service attendra le prochain lancement
                 continue
             try:
-                S.append([p for p in f(q) if p["licence"] and p["url"].startswith("https://") and (p["licence"] != "BY" or (p["auteur"] and p["page"]))])
+                tout = f(q)
+                S.append([p for p in tout if p["licence"] and p["url"].startswith("https://") and (p["licence"] != "BY" or (p["auteur"] and p["page"]))])
                 pannes[nom] = 0
-            except (Arret, Refus, AttributeError, KeyError, TypeError, ValueError):
+                c = bilan.setdefault(nom, {"trouvees": 0, "libres": 0})
+                c["trouvees"] += len(tout)
+                c["libres"] += len(S[-1])
+            except (Arret, Refus, AttributeError, KeyError, TypeError, ValueError) as e:
                 pannes[nom] = pannes.get(nom, 0) + 1
+                bilan.setdefault("pannes", []).append(f"{nom} : {str(e)[:60] or type(e).__name__}")
         for k in range(max(map(len, S), default=0)):
             for s in S:
                 if k < len(s):
@@ -292,8 +306,8 @@ def photos(x: dict, pannes: dict) -> list:
             im = reduire(ouvrir(p["url"]))
             if min(im.size) >= 300:
                 R.append({**p, "im": im})
-        except (Refus, Arret):
-            pass
+        except (Refus, Arret) as e:
+            bilan.setdefault("telechargements_rates", []).append(f"{p['service']} : {str(e)[:60]}")
     return R
 
 
@@ -308,7 +322,15 @@ def chercher(x: dict, r: Reserve, pannes: dict) -> str:
             pannes["poly"] = 0
         except (Arret, Refus, AttributeError, KeyError, TypeError, ValueError):
             mod, pannes["poly"] = None, pannes.get("poly", 0) + 1
-    P = photos(x, pannes)
+    bilan = {}
+    try:
+        return ecrire_fiche(x, r, dossier, objet, mod, photos(x, pannes, bilan), bilan)
+    except Refus as e:
+        e.bilan = bilan                            # pour savoir si c'est la recherche ou le tri qui a manque
+        raise
+
+
+def ecrire_fiche(x: dict, r: Reserve, dossier: str, objet: bool, mod, P: list, bilan: dict) -> str:
     if not P and not mod:
         raise Refus("aucune image libre trouvee")
     V = P + ([mod] if mod else [])
@@ -345,7 +367,7 @@ def chercher(x: dict, r: Reserve, pannes: dict) -> str:
         r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/{i}.jpg", Body=jpeg(b["im"]))
     r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/planche.jpg", Body=jpeg(planche(ims, 480)))
     sans = lambda p: {k: v for k, v in p.items() if k not in ("im", "vignette", "url")}
-    r.ecrire(f"{dossier}/fiche.json", {"v": 1, "id": x["id"], "demande": x["texte"], "empreinte": empreinte(x), "le": f"{datetime.date.today()}", "fiche": f, "modele": sans(mod) if garde else None,
+    r.ecrire(f"{dossier}/fiche.json", {"v": 1, "id": x["id"], "demande": x["texte"], "empreinte": empreinte(x), "le": f"{datetime.date.today()}", "fiche": f, "recolte": bilan, "modele": sans(mod) if garde else None,
                                        "sources": [{"fichier": f"{i}.jpg", **sans(b)} for i, b in enumerate(B, 1)], "regle": "S'inspirer de plusieurs vues, ne recopier aucune photo ; ni marque ni ecrit (D-002)."})
     return f"fiche ecrite, fiabilite {f['fiabilite']}, {len(B)} photos gardees sur {len(P)}, modele 3D libre : {'oui' if garde and 'fichier' in mod else 'non'}"
 
@@ -391,7 +413,7 @@ def main() -> int:
             refus.pop(cle, None)
         except Refus as e:
             note(qui, True, f"ecarte : {e}")
-            refus[cle] = {"motif": str(e), "le": f"{datetime.date.today()}"}
+            refus[cle] = {"motif": str(e), "le": f"{datetime.date.today()}", "recolte": getattr(e, "bilan", {})}
         except Arret as e:
             pannes += 1
             note(qui, False, str(e))
