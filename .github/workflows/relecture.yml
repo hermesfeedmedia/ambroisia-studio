@@ -1,0 +1,38 @@
+name: Relecture
+run-name: Relecture
+
+# Un regard neuf de Gemini sur les images des chantiers. Aucun secret Modal ici : cette action ne peut rien depenser.
+on:
+  workflow_dispatch:
+  push:                                # demande posee par scripts/agents/lancer.py
+    paths: [lancer/relecture.txt]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relecture
+  cancel-in-progress: false
+
+jobs:
+  relecture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - run: pip install -q boto3
+
+      - name: Relire
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          python studio/relecture_ligne.py
