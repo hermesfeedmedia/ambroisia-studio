@@ -24,13 +24,15 @@ from magasin_ligne import Arret, Refus, Reserve, completer
 AGENT = "AmbroisiaStudio/1.0 (https://github.com/hermesfeedmedia/ambroisia-studio; prop store references)"
 VIGNETTES, GARDEES, POIDS_PHOTO, POIDS_MODELE = 9, 4, 20_000_000, 80_000_000      # Groq n'accepte que 3 images par question : on lui montre les 3 premieres
 VIDES = {"the", "with", "and", "for", "from", "old", "vintage", "plain", "small", "large", "full", "size"}
-CHOIX = {"type": "object", "additionalProperties": False, "required": ["bonnes", "modele_convient"],
-         "properties": {"bonnes": {"type": "array", "items": {"type": "integer"}}, "modele_convient": {"type": "boolean"}}}
+VERSION = 2            # 2 : tri par ce qui est vu, parties rattachees aux photos (la v1 a garde une machine a cafe horizontale pour une machine a colonne). Changer ce nombre refait les fiches
 TX, NB = {"type": "string"}, {"type": "number"}
+VUE = {"numero": {"type": "integer"}, "vu": TX, "forme_generale": TX, "ressemble": {"type": "string", "enum": ["oui", "en_partie", "non"]}, "difference": TX}
+CHOIX = {"type": "object", "additionalProperties": False, "required": ["images", "modele_convient"],
+         "properties": {"images": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": list(VUE), "properties": VUE}}, "modele_convient": {"type": "boolean"}}}
 LT = {"type": "array", "items": TX}
-PARTIE = {"nom": TX, "forme": TX, "position": TX, "hauteur": NB, "largeur": NB, "profondeur": NB, "matiere": TX, "couleur": TX}
+PARTIE = {"nom": TX, "forme": TX, "position": TX, "hauteur": NB, "largeur": NB, "profondeur": NB, "matiere": TX, "couleur": TX, "vu_sur": {"type": "array", "items": {"type": "integer"}}}
 CHAMPS = {"nom_en": TX, "hauteur_m": NB, "largeur_m": NB, "profondeur_m": NB, "parties": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": list(PARTIE), "properties": PARTIE}},
-          "distinctif": LT, "a_eviter": LT, "forme_simple": {"type": "boolean"}, "texte_flux": TX}
+          "distinctif": LT, "a_eviter": LT, "demande_mais_pas_vu": LT, "forme_simple": {"type": "boolean"}, "texte_flux": TX}
 FICHE = {"type": "object", "additionalProperties": False, "required": list(CHAMPS), "properties": CHAMPS}
 
 
@@ -213,7 +215,7 @@ def nombre(v, a: float, b: float) -> float:
     return round(float(v), 3)
 
 
-def verifier(f: dict, x: dict) -> dict:
+def verifier(f: dict, x: dict, nb: int) -> dict:
     """La fiche doit tenir debout avant d'etre rangee : dimensions possibles, parties decrites, et un texte sans marque possible."""
     objet = x["genre"] == "objet"
     g = {k: f[k] for k in CHAMPS}
@@ -221,6 +223,10 @@ def verifier(f: dict, x: dict) -> dict:
         g[k] = nombre(f[k], .005, 12) if objet else None
     if not isinstance(f["parties"], list) or len(f["parties"]) < 2 or not all(isinstance(p, dict) and set(PARTIE) <= set(p) for p in f["parties"]):
         raise Refus("fiche : parties absentes")
+    for p in g["parties"]:
+        p["vu_sur"] = [n for n in dict.fromkeys(p["vu_sur"] if isinstance(p["vu_sur"], list) else []) if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= nb]
+    g["parties_vues"] = round(sum(bool(p["vu_sur"]) for p in g["parties"]) / len(g["parties"]), 2)
+    g["fiabilite"] = "faible" if nb < 2 or g["parties_vues"] < .5 else "bonne" if nb >= 3 and g["parties_vues"] >= .75 else "moyenne"      # faible : ne pas construire d'apres elle seule
     if objet:
         for p in f["parties"]:
             for k in ("hauteur", "largeur", "profondeur"):
@@ -244,11 +250,11 @@ def recherches(x: dict) -> list:
     if not L:                                      # le debut du texte, puis ses deux derniers mots
         m = [w for w in re.findall("[a-z]{3,}", x["texte"].split(",")[0].lower()) if w not in VIDES]
         L = [" ".join(m[-4:]), " ".join(m[-2:])]
-    return [q for q in dict.fromkeys(re.sub(r"[^A-Za-z0-9 '-]", " ", q).strip()[:80] for q in L) if q][:3]
+    return [q for q in dict.fromkeys(re.sub(r"[^A-Za-z0-9 '-]", " ", q).strip()[:80] for q in L) if q][:5]
 
 
 def empreinte(x: dict) -> str:
-    return hashlib.sha256(json.dumps([x["texte"], x.get("hauteur"), recherches(x)]).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps([VERSION, x["texte"], x.get("hauteur"), recherches(x)]).encode()).hexdigest()[:12]
 
 
 def photos(x: dict, pannes: dict) -> list:
@@ -272,7 +278,7 @@ def photos(x: dict, pannes: dict) -> list:
                     if c not in vues and p["url"] not in vues:
                         vues |= {c, p["url"]}
                         L.append(p)
-        if len(L) >= 2 * VIGNETTES:
+        if len(L) >= 3 * VIGNETTES:
             break
     if not L and pannes and all(pannes.get(n, 0) for n in ("commons", "openverse", "met")):
         raise Arret("aucun service de photos ne repond")
@@ -306,23 +312,30 @@ def chercher(x: dict, r: Reserve, pannes: dict) -> str:
     if not P and not mod:
         raise Refus("aucune image libre trouvee")
     V = P + ([mod] if mod else [])
-    ch = questionner(f"Numbered contact sheet of {len(V)} pictures, gathered to study this {'object' if objet else 'place'}: \"{x['texte']}\".\n"
-                     f"bonnes: numbers of the pictures that really show this kind of {'object, whole or almost whole and easy to read' if objet else 'place, easy to read'}, best first, preferring different angles and different makers. "
-                     "Leave out drawings of something else, pictures dominated by a person, film stills and recognizable film props. Empty if none fits.\n"
+    ch = questionner(f"Numbered contact sheet of {len(V)} pictures. For EVERY picture, in order: vu: what it really shows, in a few words. forme_generale: overall shape and orientation (upright column, wide horizontal box, arched cabinet...). "
+                     f"Only then compare with this request: \"{x['texte']}\".\n"
+                     f"ressemble: oui = same kind of {'object, same overall shape and orientation, whole or almost whole' if objet else 'place, same mood, easy to read'}; en_partie = same family but another shape, or cut, or hard to read; non = something else, "
+                     "a drawing, a picture dominated by a person, a film still or a recognizable film prop. Same use is not enough: a different shape is never oui. difference: what differs from the request.\n"
                      + (f"modele_convient: true only if picture {len(V)}, a ready 3D model, could be used as it is for the request." if mod else "modele_convient: answer false."), [jpeg(planche([v["im"] for v in V]))], CHOIX)
-    N = [n for n in dict.fromkeys(ch["bonnes"] if isinstance(ch["bonnes"], list) else []) if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(P)][:GARDEES]
-    B = [P[n - 1] for n in N]
+    T = {}
+    for v in ch["images"] if isinstance(ch["images"], list) else []:
+        n = v.get("numero") if isinstance(v, dict) else None
+        if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(P):
+            T.setdefault(n, v)
+    N = [n for n in sorted(T) if T[n].get("ressemble") == "oui"][:GARDEES]
+    B = [{**P[n - 1], "vu": brut(T[n].get("vu"))} for n in N]
     garde = bool(mod and ch["modele_convient"] is True)
     if not B and not garde:
-        raise Refus(f"{len(P)} images libres, aucune ne montre la demande")
+        raise Refus(f"{len(P)} images libres, aucune du bon type ({sum(v.get('ressemble') == 'en_partie' for v in T.values())} en partie)")
     ims = [b["im"] for b in B] + ([mod["im"]] if garde else [])
     d = ("The object is about %.2f m tall. Give real-world height, width and depth in metres. In parties, hauteur, largeur and profondeur are fractions of the whole object's height, width and depth." % x["hauteur"]
          if objet else "It is a place: put 0 for every number, and describe foreground, middle and background as parts.")
     f = verifier(questionner(f"You prepare a modelling sheet for a film prop maker. Request: \"{x['texte']}\". The {len(ims)} pictures show different real examples. Describe a NEW typical one that mixes them, not a copy of any single one.\n{d}\n"
-                             "parties: 4 to 12 parts, bottom to top, each with simple shape words (cylinder, box, dome, tube...), where it sits, material and colour as #rrggbb. "
+                             "parties: 4 to 12 parts, bottom to top, each with simple shape words (cylinder, box, dome, tube...), where it sits, material and colour as #rrggbb read on the pictures. vu_sur: numbers of the pictures where you really see this part; empty if you do not see it. "
+                             "Do not repeat the request: describe what the pictures show. demande_mais_pas_vu: what the request asks for and no picture shows. "
                              "distinctif: what makes it recognizable at a glance, three to five short points. a_eviter: brand names, logos, lettering or unique designs seen in the pictures, to be left out. "
                              "forme_simple: true if basic solids are enough to build it. texte_flux: one plain English sentence of 20 to 50 words to paint it alone, with shape, materials and colours, "
-                             "no brand, no maker, no lettering, no quotation marks.", [jpeg(i) for i in ims], FICHE), x)
+                             "no brand, no maker, no lettering, no quotation marks.", [jpeg(i) for i in ims], FICHE), x, len(ims))
     if garde:
         try:
             mod["octets"] = prendre_modele(mod, r, dossier)
@@ -334,7 +347,7 @@ def chercher(x: dict, r: Reserve, pannes: dict) -> str:
     sans = lambda p: {k: v for k, v in p.items() if k not in ("im", "vignette", "url")}
     r.ecrire(f"{dossier}/fiche.json", {"v": 1, "id": x["id"], "demande": x["texte"], "empreinte": empreinte(x), "le": f"{datetime.date.today()}", "fiche": f, "modele": sans(mod) if garde else None,
                                        "sources": [{"fichier": f"{i}.jpg", **sans(b)} for i, b in enumerate(B, 1)], "regle": "S'inspirer de plusieurs vues, ne recopier aucune photo ; ni marque ni ecrit (D-002)."})
-    return f"fiche ecrite, {len(B)} photos gardees sur {len(P)}, modele 3D libre : {'oui' if garde and 'fichier' in mod else 'non'}"
+    return f"fiche ecrite, fiabilite {f['fiabilite']}, {len(B)} photos gardees sur {len(P)}, modele 3D libre : {'oui' if garde and 'fichier' in mod else 'non'}"
 
 
 def main() -> int:
