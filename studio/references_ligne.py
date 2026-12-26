@@ -393,7 +393,7 @@ def ecrire_fiche(x: dict, r: Reserve, dossier: str, objet: bool, mod, P: list, b
 
 
 # ------------------------------------------------------------------ lieux : photos Google Images, pour comprendre seulement (D-038)
-RESERVE_REELS, PAR_JOUR, PAR_MOIS = 100, 8, 60      # SerpApi : on s'arrete s'il reste 100 recherches ou moins ; plafonds propres au studio
+RESERVE_REELS, PAR_JOUR, PAR_MOIS = 100, 15, 120      # SerpApi : on s'arrete s'il reste 100 recherches ou moins ; plafonds propres au studio
 CANDIDATES, PAR_REQUETE = 20, 7
 MARQUE = b"PRIVE-REGARDER : ne pas publier, ne pas utiliser comme texture (D-038)"
 ANGLES = ["ensemble", "hauteur_yeux", "sol", "murs", "details"]
