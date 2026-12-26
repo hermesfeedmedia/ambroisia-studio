@@ -573,6 +573,41 @@ def s_europeana(mots, x, etat):
 SOURCES = {"commons": s_commons, "commons_autour": s_commons_autour, "openverse": s_openverse, "congres": s_congres, "europeana": s_europeana}
 
 
+class Mots:
+    """Decoupe un texte comme CLIP (BPE d'octets), a partir de son tokenizer.json. Ecrit ici : la version 1 de `tokenizers` a change toutes ses fonctions et l'oeil s'est eteint le 26/12."""
+
+    def __init__(s, chemin):
+        with open(chemin, encoding="utf-8") as h:
+            m = json.load(h)["model"]
+        s.v, s.r = m["vocab"], {tuple(k.split(" ") if isinstance(k, str) else k): i for i, k in enumerate(m["merges"])}
+        g = [*range(33, 127), *range(161, 173), *range(174, 256)]
+        s.o = {**{b: chr(b) for b in g}, **{b: chr(256 + i) for i, b in enumerate(b for b in range(256) if b not in g)}}
+
+    def mot(s, t):
+        L = [s.o[b] for b in t.encode()]
+        L[-1] += "</w>"
+        while len(L) > 1:
+            k, i = min((s.r.get((L[i], L[i + 1]), 1 << 30), i) for i in range(len(L) - 1))
+            if k == 1 << 30:
+                break
+            a, b, N, j = L[i], L[i + 1], [], 0
+            while j < len(L):
+                if j < len(L) - 1 and L[j] == a and L[j + 1] == b:
+                    N.append(a + b)
+                    j += 2
+                else:
+                    N.append(L[j])
+                    j += 1
+            L = N
+        return [s.v[k] for k in L if k in s.v]
+
+    def __call__(s, texte, n=77):
+        import unicodedata
+        t = " ".join(unicodedata.normalize("NFC", texte).lower().split())
+        L = [k for m in re.findall(r"'s|'t|'re|'ve|'m|'ll|'d|[^\W\d_]+|\d|(?:[^\s\w]|_)+", t) for k in s.mot(m)][:n - 2]
+        return [49406, *L, *[49407] * (n - 1 - len(L))], [1] * (len(L) + 2) + [0] * (n - 2 - len(L))
+
+
 class Oeil:
     """CLIP ViT-B/32 (OpenAI, licence MIT), version ONNX legere, sans carte graphique. S'il manque, on compare les mots : moins bon, jamais bloquant."""
     BASE = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/"
@@ -582,7 +617,6 @@ class Oeil:
         try:
             import numpy
             import onnxruntime
-            from tokenizers import Tokenizer
             d = dossier or os.path.join(tempfile.gettempdir(), "clip_b32")
             os.makedirs(d, exist_ok=True)
             for f, a in (("tokenizer.json", "tokenizer.json"), ("texte.onnx", "onnx/text_model_quantized.onnx"), ("image.onnx", "onnx/vision_model_quantized.onnx")):
@@ -592,9 +626,7 @@ class Oeil:
                     with open(p + ".tmp", "wb") as h:
                         h.write(b)
                     os.replace(p + ".tmp", p)
-            s.np, s.t = numpy, Tokenizer.from_file(os.path.join(d, "tokenizer.json"))
-            s.t.enable_truncation(77)
-            s.t.enable_padding(length=77, pad_id=49407)
+            s.np, s.t = numpy, Mots(os.path.join(d, "tokenizer.json"))
             s.mt, s.mi = (onnxruntime.InferenceSession(os.path.join(d, f), providers=["CPUExecutionProvider"]) for f in ("texte.onnx", "image.onnx"))
             s.pret = True
         except Exception as e:                     # tri facultatif : aucune panne ici ne doit arreter la recherche
@@ -607,8 +639,8 @@ class Oeil:
         return v / s.np.linalg.norm(v, axis=1, keepdims=True)
 
     def textes(s, T):
-        E = s.t.encode_batch(T)
-        return s._un(s.mt, {"input_ids": s.np.array([e.ids for e in E], s.np.int64), "attention_mask": s.np.array([e.attention_mask for e in E], s.np.int64)})
+        E = [s.t(t) for t in T]
+        return s._un(s.mt, {"input_ids": s.np.array([e[0] for e in E], s.np.int64), "attention_mask": s.np.array([e[1] for e in E], s.np.int64)})
 
     def images(s, ims):
         from PIL import Image
@@ -815,7 +847,7 @@ def chercher_lieu(x: dict, r: Reserve, oeil: Oeil = None) -> str:
                 except (Arret, Refus, AttributeError, KeyError, TypeError, ValueError) as e:
                     muets[nom] = muets.get(nom, 0) + 1
                     if muets[nom] == 2:
-                        motifs.append(f"{nom} muette ({type(e).__name__})")
+                        motifs.append(f"{nom} muette ({type(e).__name__} : {str(e)[:60]})")
         P = trier(P + rapporter(C, P, 70), phrases, oeil)
     bonnes = sum(p["proche"] >= (.25 if oeil.pret else .5) for p in P)
     if mode == "serpapi" or (mode == "tout" and bonnes < 12):
@@ -868,7 +900,7 @@ def objet_regarde(x: dict, r: Reserve, oeil: Oeil = None) -> str:
 
 
 def empreinte_lieu(x: dict) -> str:
-    return hashlib.sha256(json.dumps(["lieu", 3, __import__("unicodedata").normalize("NFC", x["texte"]), x["langue"], x.get("coordonnees"), x.get("sources", "tout")]).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps(["lieu", 4, __import__("unicodedata").normalize("NFC", x["texte"]), x["langue"], x.get("coordonnees"), x.get("sources", "tout")]).encode()).hexdigest()[:12]
 
 
 def lieu(x: dict) -> dict:
