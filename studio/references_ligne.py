@@ -839,7 +839,7 @@ def objet_regarde(x: dict, r: Reserve, oeil: Oeil = None) -> str:
 
 
 def empreinte_lieu(x: dict) -> str:
-    return hashlib.sha256(json.dumps(["lieu", 2, x["texte"], x["langue"], x.get("coordonnees"), x.get("sources", "tout")]).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps(["lieu", 2, __import__("unicodedata").normalize("NFC", x["texte"]), x["langue"], x.get("coordonnees"), x.get("sources", "tout")]).encode()).hexdigest()[:12]
 
 
 def lieu(x: dict) -> dict:
