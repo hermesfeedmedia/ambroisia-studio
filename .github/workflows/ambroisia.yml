@@ -1,0 +1,40 @@
+name: Ambroisia
+run-name: Ambroisia
+
+# Envoie une tache privee a Kaggle (carte graphique gratuite). Aucun secret Modal ici : cette action ne peut rien depenser.
+on:
+  workflow_dispatch:
+    inputs:
+      relancer:
+        description: Recommencer apres une panne
+        type: boolean
+        default: false
+  push:
+    paths: [lancer/ambroisia.txt]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ambroisia
+  cancel-in-progress: false
+
+jobs:
+  envoyer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: pip install -q boto3 kaggle
+      - name: Envoyer
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          RELANCER: ${{ inputs.relancer }}
+        run: python studio/ambroisia_ligne.py
