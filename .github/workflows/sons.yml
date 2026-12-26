@@ -1,0 +1,26 @@
+﻿name: Sons
+on:
+  workflow_dispatch:
+  push:
+    paths: [lancer/sons.txt]
+permissions:
+  contents: read
+concurrency:
+  group: sons
+  cancel-in-progress: false
+jobs:
+  banque:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install requests boto3
+      - run: python -B -m unittest discover -s studio/sons
+      - run: python -B studio/sons/sons_ligne.py --r2
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
