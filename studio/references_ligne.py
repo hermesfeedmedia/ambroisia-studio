@@ -397,6 +397,7 @@ RESERVE_REELS, PAR_JOUR, PAR_MOIS = 100, 8, 60      # SerpApi : on s'arrete s'il
 CANDIDATES, PAR_REQUETE = 20, 7
 MARQUE = b"PRIVE-REGARDER : ne pas publier, ne pas utiliser comme texture (D-038)"
 ANGLES = ["ensemble", "hauteur_yeux", "sol", "murs", "details"]
+OUTILS = {"view", "wide", "eye", "level", "close", "details", "detail", "landscape", "texture", "photo", "photograph", "near", "hauteur", "yeux", "sunset", "night", "vue", "ground", "artifact"}      # mots de cadrage, inutiles dans un catalogue
 SITES_REFUSES = ("alamy", "gettyimages", "istockphoto", "shutterstock", "dreamstime", "depositphotos", "123rf", "adobe", "agefotostock", "stocksy", "bigstock", "freepik", "vecteezy", "pngtree", "midjourney", "lexica", "civitai",
                  "openart", "nightcafe", "deviantart", "artstation", "sketchfab", "turbosquid", "cgtrader", "etsy", "redbubble", "youtube", "tiktok")
 MOTS_REFUSES = r"\b(vector|clip ?art|drawing|illustration|painting|cartoon|coloring|render(ing)?|3d model|concept art|ai[- ]generated|midjourney|wallpaper|icon|logo|minecraft|lego)\b"
@@ -597,7 +598,7 @@ class Oeil:
             s.mt, s.mi = (onnxruntime.InferenceSession(os.path.join(d, f), providers=["CPUExecutionProvider"]) for f in ("texte.onnx", "image.onnx"))
             s.pret = True
         except Exception as e:                     # tri facultatif : aucune panne ici ne doit arreter la recherche
-            s.motif = type(e).__name__
+            s.motif = f"{type(e).__name__} : {str(e)[:160]}"          # ecrit dans la fiche : le 26/12 l'oeil manquait et rien ne disait pourquoi
 
     def _un(s, m, entree):
         noms = {e.name for e in m.get_inputs()}
@@ -647,10 +648,13 @@ class Bibliotheque:
         if not isinstance(s.i, dict) or not isinstance(s.i.get("photos"), dict):
             raise Arret("bibliotheque : index illisible")          # jamais reecrite par-dessus
 
-    def chercher(s, textes: list, oeil: Oeil, n: int = 12) -> list:
+    def chercher(s, textes: list, oeil: Oeil, n: int = 12, sans: tuple = ()) -> list:
+        """sans : services a laisser de cote. En mode « maison », sans Google : sinon la comparaison compare Google a lui-meme (vu le 26/12)."""
         L = []
         T = oeil.textes(["a photo of " + t[:200] for t in textes]) if oeil.pret and s.i["photos"] else None
         for k, f in s.i["photos"].items():
+            if f.get("service") in sans:
+                continue
             if T is not None and f.get("vecteur"):
                 v = oeil.np.frombuffer(base64.b64decode(f["vecteur"]), oeil.np.float16).astype(oeil.np.float32)
                 note_, seuil = float((T @ v).max()), .27
@@ -741,6 +745,26 @@ def requetes_lieu(x: dict) -> list:
     return R[:5]
 
 
+def courtes(mots: str) -> list:
+    """Les fonds libres exigent tous les mots : une recherche de sept mots, faite pour Google, y rend zero. On garde les noms, trois puis deux a la fois."""
+    m = [k for k in re.findall(r"[^\W\d_]{3,}", mots.lower()) if k not in VIDES and k not in OUTILS]
+    return list(dict.fromkeys(" ".join(m[i:i + n]) for n in (3, 2) for i in range(max(1, len(m) - n + 1)) if m[i:i + n]))[:4]
+
+
+def requetes_fonds(x: dict, Q: list) -> list:
+    """Six recherches de deux ou trois mots pour les catalogues de photos libres. Sans le modele, on raccourcit celles de Google."""
+    import modeles
+    try:
+        q = modeles.demander("auteur", f"Write 6 searches for a public-domain photo catalogue (Wikimedia Commons, Library of Congress) to understand this film location: \"{x['texte']}\".\nThe catalogue needs EVERY word to match, so each search has 2 or 3 plain words, a common noun phrase such as \"steamship deck\" or \"filling station\". "
+                             "Use the words a librarian of that period would use. No year, no camera word (view, close up, wide), no film title. One per angle at least: ensemble, hauteur_yeux, sol, murs, details.", [], .4, REQUETES, niveau="petit")
+        L = [(" ".join(re.sub(r"[^\w '-]", " ", str(k["mots"])).split()[:3]), k["angle"]) for k in q["requetes"] if k.get("angle") in ANGLES]
+    except (modeles.Panne, KeyError, TypeError, ValueError):
+        L = []
+    if len(L) < 3:
+        L += [(c, a) for m, a in Q for c in courtes(m)[:2]]
+    return list(dict.fromkeys(q for q in L if len(q[0]) >= 4))[:8]
+
+
 def choisir_lieu(P: list, t: dict) -> list:
     """8 photos au plus : vraies, sans filigrane lourd, du bon lieu ; d'abord une par angle, puis les mieux notees, deux par angle au plus."""
     V = {}
@@ -770,11 +794,16 @@ def chercher_lieu(x: dict, r: Reserve, oeil: Oeil = None) -> str:
         r.ecrire(cq, Q)
     bib, C = Bibliotheque(r), []
     phrases = [x["texte"]] + [m for m, _ in Q if m.isascii()]
-    P = bib.chercher(phrases, oeil) if mode != "serpapi" else []
+    P = bib.chercher(phrases, oeil, sans=("Google Images",) if mode == "maison" else ()) if mode != "serpapi" else []
     bilan["bibliotheque"] = len(P)
     if mode != "serpapi":
-        muets = {}
-        for m, a in Q:
+        muets, cf = {}, cq.replace(".json", "_fonds.json")
+        K = [tuple(q) for q in r.lire(cf, [])]
+        if not K:
+            K = requetes_fonds(x, Q)
+            r.ecrire(cf, K)
+        phrases += [m for m, _ in K if m.isascii()]
+        for m, a in K:
             for nom, f in SOURCES.items():
                 if muets.get(nom, 0) >= 2:
                     continue
@@ -813,7 +842,7 @@ def chercher_lieu(x: dict, r: Reserve, oeil: Oeil = None) -> str:
     for i, b in enumerate(B, 1):
         r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/{i}.jpg", Body=jpeg_prive(b["im"]))
     r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/planche.jpg", Body=jpeg_prive(planche([b["im"] for b in B], 480)))
-    r.ecrire(f"{dossier}/fiche.json", {"v": 1, "prive": True, "usage": "regarder", "id": x["id"], "demande": x["texte"], "empreinte": empreinte_lieu(x), "le": f"{datetime.date.today()}", "recolte": bilan, "tri": "clip" if oeil.pret else "mots", "fiche": f,
+    r.ecrire(f"{dossier}/fiche.json", {"v": 1, "prive": True, "usage": "regarder", "id": x["id"], "demande": x["texte"], "empreinte": empreinte_lieu(x), "le": f"{datetime.date.today()}", "recolte": bilan, "tri": "clip" if oeil.pret else "mots", "oeil": oeil.motif, "pannes": motifs, "fiche": f,
                                        "sources": [{"fichier": f"{i}.jpg", **{k: b[k] for k in ("page", "source", "titre", "auteur", "licence_dite", "vu", "angle", "apprend")}} for i, b in enumerate(B, 1)],
                                        "regle": "Pour comprendre seulement : ni texture, ni toile, ni image de depart, ni publication (D-038). Ni nom, ni logo, ni oeuvre (D-002)."})
     n = bib.garder(B, x["texte"])
@@ -839,7 +868,7 @@ def objet_regarde(x: dict, r: Reserve, oeil: Oeil = None) -> str:
 
 
 def empreinte_lieu(x: dict) -> str:
-    return hashlib.sha256(json.dumps(["lieu", 2, __import__("unicodedata").normalize("NFC", x["texte"]), x["langue"], x.get("coordonnees"), x.get("sources", "tout")]).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps(["lieu", 3, __import__("unicodedata").normalize("NFC", x["texte"]), x["langue"], x.get("coordonnees"), x.get("sources", "tout")]).encode()).hexdigest()[:12]
 
 
 def lieu(x: dict) -> dict:
