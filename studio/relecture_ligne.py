@@ -1,6 +1,7 @@
 """Un regard neuf sur les images des chantiers : R2 relecture/<nom>/*.jpg -> Gemini (Groq en secours) -> relecture_avis/<nom>.json et .md. Gratuit, sans Modal.
 python studio/relecture_ligne.py      Un dossier deja relu avec les memes images n'est pas relu.
 Le modele ne sait pas ce qui etait voulu : il decrit d'abord ce qu'il voit, puis les defauts. question.txt (facultatif) ajoute une question neutre.
+Avec demande.txt, le dossier est une question libre a un grand Gemini gratuit (images facultatives) : la reponse brute va dans relecture_avis/<nom>.json. Pas de remplacant : si aucun grand modele ne repond, elle repart au lancement suivant.
 Rien de prive n'est affiche : le journal du depot est public."""
 import hashlib
 import json
@@ -8,11 +9,13 @@ import os
 import re
 import sys
 import tempfile
+import time
 
 import gag
 from connexions import BUCKET, manque, note, resume
 
 DOSSIERS, IMAGES = 12, 8             # par lancement ; par dossier
+DEMANDES, DEPART_MAX = 4, 600        # questions libres par lancement ; secondes apres lesquelles on n'en commence plus (l'action s'arrete a 30 minutes)
 TX = {"type": "string"}
 DEFAUT = {"image": {"type": "integer"}, "endroit": TX, "defaut": TX, "gravite": {"type": "string", "enum": ["bloquant", "a_corriger", "leger"]}}
 CHAMPS = {"ce_que_je_vois": TX, "defauts": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": list(DEFAUT), "properties": DEFAUT}},
@@ -60,6 +63,18 @@ def relire(c3, modeles, nom, fichiers, empreinte):
     return f"{len(images)} images, {len(d)} defauts, {qui}"
 
 
+def repondre(c3, modeles, nom, fichiers, empreinte):
+    """Question libre d'un chantier. Rien n'est juge ici : l'appelant verifie la reponse."""
+    texte = lire(c3, next(k for k in fichiers if k.endswith("/demande.txt"))).decode("utf-8", "replace").strip()
+    if not texte or len(texte) > 60000:
+        raise ValueError("demande vide ou trop longue")
+    n = len(modeles.JOURNAL)
+    r = modeles.demander("auteur", texte, [lire(c3, k) for k in fichiers if k.lower().endswith((".jpg", ".jpeg"))][:IMAGES], .6, None, niveau="chef", remplacants=False)
+    qui = ", ".join(dict.fromkeys(m[1] for m in modeles.JOURNAL[n:]))
+    c3.put_object(Bucket=BUCKET, Key=f"relecture_avis/{nom}.json", Body=json.dumps({"nom": nom, "empreinte": empreinte, "modele": qui, "reponse": r}, ensure_ascii=False, indent=1).encode())
+    return qui
+
+
 def main() -> int:
     m = manque("CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
     if len(manque("GEMINI_API_KEY", "GROQ_API_KEY")) == 2:
@@ -69,7 +84,10 @@ def main() -> int:
         return 1
     c3, d = gag.client_r2(), tempfile.mkdtemp()
     for k in ("modeles.py", "quotas.json"):
-        c3.download_file(BUCKET, "magasin/outils/" + k, os.path.join(d, k))
+        try:                                      # la version que la redaction tient a jour, sinon celle du magasin
+            c3.download_file(BUCKET, "gags/episode/" + k, os.path.join(d, k))
+        except Exception:
+            c3.download_file(BUCKET, "magasin/outils/" + k, os.path.join(d, k))
     sys.path.insert(0, d)
     import modeles
     D = {}
@@ -78,17 +96,23 @@ def main() -> int:
         if x:
             D.setdefault(x[1], []).append((k, tag))
     avis = {k for k, _ in lister(c3, "relecture_avis/")}
-    faits = pannes = 0
+    faits = pannes = libres = 0
+    debut = time.time()
     for nom, L in sorted(D.items()):
         e = hashlib.sha256(json.dumps(sorted(L)).encode()).hexdigest()[:16]
         try:
             if f"relecture_avis/{nom}.json" in avis and json.loads(lire(c3, f"relecture_avis/{nom}.json")).get("empreinte") == e:
                 continue
+            libre = any(k.endswith("/demande.txt") for k, _ in L)
+            if libre and (libres >= DEMANDES or time.time() - debut > DEPART_MAX):
+                note("Reste", True, "une question attend le prochain lancement")
+                continue
             if faits + pannes >= DOSSIERS:
                 note("Reste", True, "d'autres dossiers attendent le prochain lancement")
                 break
             faits += 1
-            note(f"Dossier {faits}", True, relire(c3, modeles, nom, sorted(k for k, _ in L), e))
+            libres += libre
+            note(f"Dossier {faits}", True, (repondre if libre else relire)(c3, modeles, nom, sorted(k for k, _ in L), e))
         except Exception as x:                    # un dossier en panne n'emporte pas les autres
             pannes += 1
             note(f"Dossier {faits}", False, type(x).__name__)

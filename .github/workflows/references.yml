@@ -39,6 +39,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}      # offre gratuite, plafonnee dans references_ligne.py
         run: |
           if [ -z "$CHOIX" ]; then read -r CHOIX _ < lancer/references.txt; fi
           LISTE="$CHOIX" python studio/references_ligne.py

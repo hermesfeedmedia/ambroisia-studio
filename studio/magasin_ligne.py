@@ -123,6 +123,9 @@ def chronometrer(*a: str, limite: int = 2400) -> tuple:
 
 def sculpter(d: str, image: str, glb: str, graine: int) -> tuple:
     """Rend (secondes de carte chronometrees, details ecrits par TRELLIS). En cas d'echec, l'erreur porte les secondes deja prises."""
+    with open(image, "rb") as f:                   # une photo de regarder/ ne devient jamais un objet (D-038). La marque est dans le fichier, le nom n'y change rien
+        if b"PRIVE-REGARDER" in f.read():
+            raise Refus("photo privee, pour regarder seulement")
     if os.path.exists(glb):
         os.rename(glb, glb + ".vieux")
     c, t, carte = chronometrer("modal", "run", os.path.join(d, "trellis2_modal.py"), "--image", image, "--out", glb, "--resolution", "1024", "--faces", "200000", "--texture", "2048", "--seed", str(graine), limite=2400)

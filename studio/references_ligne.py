@@ -2,14 +2,17 @@
 LISTE=cafe python studio/references_ligne.py
 Meme liste que magasin_ligne.py (magasin/listes/<nom>.json sur R2), avec en plus, au choix, "recherche" : ["mots", "autres mots"]. Resultat : magasin/references/<id>/ (1.jpg..5.jpg, planche.jpg, fiche.json, modele/).
 Rien de prive n'est affiche : le journal du depot est public. Licences gardees : CC0, domaine public, CC BY avec auteur et lien. Tout le reste est refuse, meme CC BY-SA.
+Un element {"id", "genre": "lieu", "texte", "langue"} prend l'autre chemin (D-038) : photos Google Images par SerpApi, rangees dans magasin/regarder/<id>/. PRIVEES : pour comprendre, jamais une texture, une toile, une image de depart de TRELLIS, ni une publication. Chaque photo porte la marque PRIVE dans son fichier ; est_privee() la reconnait meme renommee.
 Les photos servent a comprendre l'objet, jamais a le recopier : la fiche melange plusieurs vues et ne nomme aucune marque."""
 import datetime
 import hashlib
 import html
 import io
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import time
@@ -37,25 +40,35 @@ FICHE = {"type": "object", "additionalProperties": False, "required": list(CHAMP
 
 
 # ------------------------------------------------------------------ reseau
-def ouvrir(url: str, limite: int = POIDS_PHOTO) -> bytes:
-    """Lit une adresse https, sans jamais depasser le poids permis. Deux nouveaux essais si le service est charge."""
+class Redirection(urllib.request.HTTPRedirectHandler):
+    def redirect_request(s, req, fp, code, msg, headers, newurl):
+        if not adresse_publique(newurl):
+            raise Refus("redirection refusee")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def ouvrir(url: str, limite: int = POIDS_PHOTO, essais: int = 3, prudent: bool = False) -> bytes:
+    """Lit une adresse https, sans jamais depasser le poids permis. Deux nouveaux essais si le service est charge. prudent : adresse venue d'inconnus, chaque redirection est controlee."""
     if not url.startswith("https://"):
         raise Refus("adresse refusee")
-    for essai in range(3):
+    if prudent and not adresse_publique(url):
+        raise Refus("adresse refusee")
+    lecteur = urllib.request.build_opener(Redirection) if prudent else urllib.request.build_opener()
+    for essai in range(essais):
         time.sleep(.6)                             # les services gratuits coupent ceux qui vont trop vite
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": AGENT}), timeout=60) as r:
+            with lecteur.open(urllib.request.Request(url, headers={"User-Agent": AGENT}), timeout=60) as r:
                 b = r.read(limite + 1)
             if len(b) > limite:
                 raise Refus("fichier trop lourd")
             return b
         except urllib.error.HTTPError as e:
-            if e.code not in (429, 500, 502, 503, 504) or essai == 2:
+            if e.code not in (429, 500, 502, 503, 504) or essai == essais - 1:
                 raise Arret(f"code {e.code}") from None
             a = str(e.headers.get("Retry-After") or "")
             time.sleep(min(60, int(a) if a.isdigit() else 5 * (essai + 1)))
         except (OSError, ValueError) as e:
-            if essai == 2:
+            if essai == essais - 1:
                 raise Arret(type(e).__name__) from None
             time.sleep(3)
 
@@ -372,6 +385,227 @@ def ecrire_fiche(x: dict, r: Reserve, dossier: str, objet: bool, mod, P: list, b
     return f"fiche ecrite, fiabilite {f['fiabilite']}, {len(B)} photos gardees sur {len(P)}, modele 3D libre : {'oui' if garde and 'fichier' in mod else 'non'}"
 
 
+# ------------------------------------------------------------------ lieux : photos Google Images, pour comprendre seulement (D-038)
+RESERVE_REELS, PAR_JOUR, PAR_MOIS = 100, 8, 60      # SerpApi : on s'arrete s'il reste 100 recherches ou moins ; plafonds propres au studio
+CANDIDATES, PAR_REQUETE = 20, 7
+MARQUE = b"PRIVE-REGARDER : ne pas publier, ne pas utiliser comme texture (D-038)"
+ANGLES = ["ensemble", "hauteur_yeux", "sol", "murs", "details"]
+SITES_REFUSES = ("alamy", "gettyimages", "istockphoto", "shutterstock", "dreamstime", "depositphotos", "123rf", "adobe", "agefotostock", "stocksy", "bigstock", "freepik", "vecteezy", "pngtree", "midjourney", "lexica", "civitai",
+                 "openart", "nightcafe", "deviantart", "artstation", "sketchfab", "turbosquid", "cgtrader", "etsy", "redbubble", "youtube", "tiktok")
+MOTS_REFUSES = r"\b(vector|clip ?art|drawing|illustration|painting|cartoon|coloring|render(ing)?|3d model|concept art|ai[- ]generated|midjourney|wallpaper|icon|logo|minecraft|lego)\b"
+REQUETES = {"type": "object", "additionalProperties": False, "required": ["requetes"], "properties": {"requetes": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["mots", "angle"], "properties": {"mots": TX, "angle": {"type": "string", "enum": ANGLES}}}}}}
+VUE_LIEU = {"numero": {"type": "integer"}, "vu": TX, "vraie_photo": {"type": "boolean"}, "filigrane": {"type": "boolean"}, "meme_lieu": {"type": "string", "enum": ["oui", "en_partie", "non"]}, "epoque_juste": {"type": "boolean"}, "angle": {"type": "string", "enum": ANGLES}, "apprend": TX, "note": NB}
+TRI = {"type": "object", "additionalProperties": False, "required": ["images"], "properties": {"images": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": list(VUE_LIEU), "properties": VUE_LIEU}}}}
+MESURE = {"quoi": TX, "metres": NB, "vu_sur": {"type": "array", "items": {"type": "integer"}}}
+MATIERE = {"ou": TX, "matiere": TX, "couleur": TX, "etat": TX}
+CHAMPS_LIEU = {"en_une_phrase": TX, "proportions": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": list(MESURE), "properties": MESURE}}, "matieres": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": list(MATIERE), "properties": MATIERE}},
+               "usure": LT, "objets": LT, "lumiere": TX, "doit_se_voir": LT, "protege_a_changer": LT, "anachronismes": LT}
+FICHE_LIEU = {"type": "object", "additionalProperties": False, "required": list(CHAMPS_LIEU), "properties": CHAMPS_LIEU}
+ECARTS = {"type": "object", "additionalProperties": False, "required": ["note", "reconnaissable", "ecarts", "copie_reconnaissable"], "properties": {"note": NB, "reconnaissable": {"type": "boolean"}, "ecarts": LT, "copie_reconnaissable": {"type": "boolean"}}}
+
+
+def est_privee(b: bytes) -> bool:
+    """Vrai si ces octets sont une photo de l'etagere regarder/, meme copiee ou renommee."""
+    return MARQUE[:14] in b
+
+
+def jpeg_prive(im) -> bytes:
+    """JPEG dont le premier bloc est un commentaire portant la marque."""
+    b = jpeg(im)
+    return b[:2] + b"\xff\xfe" + (len(MARQUE) + 2).to_bytes(2, "big") + MARQUE + b[2:]
+
+
+class Budget:
+    """Aucune recherche sans avoir relu le solde du compte et le compteur du studio. Illisible : on ne cherche pas."""
+
+    def __init__(s, r: Reserve):
+        s.r, s.cle = r, os.environ.get("SERPAPI_API_KEY", "").strip()
+
+    def prendre(s) -> None:
+        if not s.cle:
+            raise Arret("SerpApi : pas de cle")
+        try:
+            a = json.loads(ouvrir("https://serpapi.com/account.json?" + urllib.parse.urlencode({"api_key": s.cle}), 200_000))
+            v = a.get("total_searches_left", a.get("plan_searches_left"))
+            reste = int(v) if not isinstance(v, bool) else None
+        except (Arret, Refus, ValueError, TypeError, AttributeError):
+            reste = None
+        if reste is None:
+            raise Arret("SerpApi : solde illisible")
+        if reste <= RESERVE_REELS:
+            raise Arret("SerpApi : le reste est garde pour les Reels et les stories")
+        jour = f"{datetime.datetime.now(datetime.timezone.utc).date()}"
+        c = s.r.lire("regarder/compteur.json", {})
+        if not isinstance(c, dict) or not all(isinstance(v, int) for v in c.values()):
+            raise Arret("SerpApi : compteur du studio illisible")
+        if c.get(jour, 0) >= PAR_JOUR or sum(v for k, v in c.items() if k.startswith(jour[:7])) >= PAR_MOIS:
+            raise Arret("SerpApi : plafond du studio atteint")
+        c[jour] = c.get(jour, 0) + 1               # compte avant d'appeler : une panne ne rend jamais une recherche gratuite
+        s.r.ecrire("regarder/compteur.json", {k: v for k, v in sorted(c.items())[-120:]})
+
+
+def google_images(mots: str, langue: str, r: Reserve, budget: Budget) -> list:
+    """20 candidates au plus. Une requete deja faite est relue, jamais repayee."""
+    mots = re.sub(r"\s+", " ", mots).strip().lower()[:120]
+    cle = "regarder/cache/" + hashlib.sha256(f"{langue}|{mots}".encode()).hexdigest()[:24] + ".json"
+    c = r.lire(cle, None)
+    if isinstance(c, dict) and isinstance(c.get("L"), list):
+        return c["L"]
+    budget.prendre()
+    try:
+        d = json.loads(ouvrir("https://serpapi.com/search.json?" + urllib.parse.urlencode({"engine": "google_images", "q": mots, "hl": langue, "safe": "active", "imgsz": "l", "api_key": budget.cle}), 8_000_000, essais=1))
+    except ValueError:
+        raise Arret("SerpApi : reponse illisible") from None
+    if not isinstance(d, dict) or (d.get("error") and not d.get("images_results")):
+        raise Arret("SerpApi : aucune reponse")    # le texte de l'erreur peut contenir la cle : il n'est pas repris
+    L = [{"url": str(x.get("original") or ""), "page": str(x.get("link") or ""), "titre": brut(x.get("title")), "source": brut(x.get("source")), "l": int(x.get("original_width") or 0), "h": int(x.get("original_height") or 0)}
+         for x in (d.get("images_results") or [])[:60] if isinstance(x, dict) and not x.get("is_product")]
+    L = [p for p in L if ecran(p)][:CANDIDATES]
+    r.ecrire(cle, {"le": f"{datetime.date.today()}", "L": L})
+    return L
+
+
+def ecran(p: dict) -> bool:
+    """Premier tri, sans regarder : taille, site, mots du titre."""
+    hote = (urllib.parse.urlparse(p["url"]).hostname or "") + " " + (urllib.parse.urlparse(p["page"]).hostname or "")
+    return p["url"].startswith("https://") and min(p["l"], p["h"]) >= 600 and max(p["l"], p["h"]) <= 9000 and not any(k in hote for k in SITES_REFUSES) and not re.search(MOTS_REFUSES, p["titre"], re.I)
+
+
+def adresse_publique(url: str) -> bool:
+    """Ces adresses viennent d'inconnus : jamais une machine interne."""
+    try:
+        u = urllib.parse.urlparse(url)
+        return u.scheme == "https" and u.port in (None, 443) and not u.username and all(ipaddress.ip_address(a[4][0]).is_global for a in socket.getaddrinfo(u.hostname, 443))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def trace(im) -> int:
+    """Empreinte de 64 bits : deux copies de la meme photo ont presque la meme."""
+    v = list(im.convert("L").resize((9, 8)).getdata())
+    return sum((v[j * 9 + i] > v[j * 9 + i + 1]) << (j * 8 + i) for j in range(8) for i in range(8))
+
+
+def couleurs(ims: list, n: int = 6) -> list:
+    """Couleurs mesurees sur les photos, avec leur part. Le modele n'a pas a les deviner."""
+    from PIL import Image
+    P = Image.new("RGB", (96 * len(ims), 96))
+    for i, im in enumerate(ims):
+        P.paste(im.resize((96, 96)), (96 * i, 0))
+    q = P.quantize(n, method=Image.Quantize.MEDIANCUT)
+    p, t = q.getpalette(), P.width * P.height
+    return [{"couleur": "#%02x%02x%02x" % tuple(p[3 * k:3 * k + 3]), "part": round(c / t, 2)} for c, k in sorted(q.getcolors(), reverse=True)]
+
+
+def requetes_lieu(x: dict) -> list:
+    """3 a 5 recherches qui se completent. Le modele les ecrit ; sans lui, des modeles simples."""
+    import modeles
+    t = x["texte"]
+    try:
+        q = modeles.demander("auteur", f"Write 4 or 5 Google Images searches (3 to 8 words each) to understand this film location before building it: \"{t}\".\nOne per angle: ensemble (wide view), hauteur_yeux (eye level, where people stand), sol (ground surface close up), murs (facades or walls), "
+                             f"details (objects and furniture). Put the right period in at least two of them. Write two of them in the local language of the place ({x['langue']} if unsure), the others in English. No film title, no actor name, no quotation marks, no site: operator.", [], .4, REQUETES, niveau="petit")
+        L = [(str(k["mots"]), k["angle"]) for k in q["requetes"] if k.get("angle") in ANGLES]
+    except (modeles.Panne, KeyError, TypeError, ValueError):
+        L = []
+    vus, R = set(), []
+    for m, a in L + [(f"{t[:70]} street view", "hauteur_yeux"), (f"{t[:70]}", "ensemble"), (f"{t[:60]} ground texture", "sol")] * (len(L) < 3):
+        m = re.sub(r"[^\w '-]", " ", m).strip()
+        if a not in vus and len(m) >= 5:
+            vus.add(a)
+            R.append((m, a))
+    return R[:5]
+
+
+def choisir_lieu(P: list, t: dict) -> list:
+    """8 photos au plus : vraies, sans filigrane lourd, du bon lieu ; d'abord une par angle, puis les mieux notees, deux par angle au plus."""
+    V = {}
+    for v in t["images"] if isinstance(t["images"], list) else []:
+        n = v.get("numero") if isinstance(v, dict) else None
+        if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(P) and v.get("vraie_photo") is True and v.get("filigrane") is False and v.get("meme_lieu") in ("oui", "en_partie") and v.get("angle") in ANGLES:
+            V.setdefault(n, v)
+    cote = lambda n: ((V[n]["meme_lieu"] == "oui") * 4 + (V[n].get("epoque_juste") is True) * 3 + (V[n]["note"] if isinstance(V[n].get("note"), (int, float)) else 0) / 5, -n)
+    L, par = [], {}
+    for tour in (1, 2):
+        for n in sorted(V, key=cote, reverse=True):
+            a = V[n]["angle"]
+            if n not in L and par.get(a, 0) < tour and len(L) < 8:
+                L.append(n)
+                par[a] = par.get(a, 0) + 1
+    return [{**P[n - 1], "vu": brut(V[n].get("vu")), "angle": V[n]["angle"], "apprend": brut(V[n].get("apprend"))} for n in L]
+
+
+def chercher_lieu(x: dict, r: Reserve) -> str:
+    """Photos privees et fiche d'un lieu, dans regarder/<id>/."""
+    budget, L, motifs, dossier = Budget(r), [], [], f"regarder/{x['id']}"
+    for m, a in requetes_lieu(x):
+        try:
+            L.append([{**p, "cherche": a} for p in google_images(m, x["langue"] if not m.isascii() else "en", r, budget)])
+        except Arret as e:
+            motifs.append(str(e)[:80])
+            break
+    P, T, vues = [], [], set()
+    for k in range(CANDIDATES):                    # une par requete, chacune a son tour
+        for S in L:
+            if k < len(S) and sum(p["cherche"] == S[k]["cherche"] for p in P) < PAR_REQUETE and S[k]["url"] not in vues:
+                vues.add(S[k]["url"])
+                try:
+                    im = reduire(ouvrir(S[k]["url"], essais=1, prudent=True), 1280)
+                    t = trace(im)
+                    if min(im.size) >= 400 and all((t ^ u).bit_count() > 8 for u in T):
+                        T.append(t)
+                        P.append({**S[k], "im": im})
+                except (Refus, Arret, ValueError):  # certains sites refusent : la suivante
+                    pass
+    if not P:
+        raise (Arret(motifs[0]) if motifs else Refus("aucune photo exploitable"))
+    P = P[:30]
+    ch = questionner(f"Numbered contact sheet of {len(P)} pictures found for this film location: \"{x['texte']}\". For EVERY picture, in order: vu: what it shows. vraie_photo: false for a drawing, painting, 3D render or AI-made picture. filigrane: true if a stock watermark covers it. "
+                     "meme_lieu: oui = same kind of place and same region; en_partie = close; non = something else. epoque_juste: nothing visible contradicts the requested period. angle: ensemble, hauteur_yeux, sol, murs or details. "
+                     "apprend: what a set builder learns from this one and not from the others. note: 0 to 10, usefulness.", [jpeg(planche([p["im"] for p in P]))], TRI)
+    B = choisir_lieu(P, ch)
+    if len(B) < 3:
+        raise Refus(f"{len(P)} photos vues, {len(B)} utiles : trop peu pour comprendre le lieu")
+    f = questionner(f"You are a film production designer. Location to build: \"{x['texte']}\". The {len(B)} pictures show real places of this kind. Describe the KIND of place, never one precise building.\n"
+                    "proportions: 5 to 10 real sizes in metres (street width, wall height, door height, ledge, step, stall...), vu_sur: pictures where you see it. matieres: 4 to 10, where, material, colour #rrggbb read on the pictures, state. usure: how age shows, and where. objets: things standing around, most typical first. "
+                    "lumiere: direction, hardness, colour. doit_se_voir: 3 to 5 things without which nobody recognizes the place. protege_a_changer: every logo, shop sign, brand, artwork, recent signature building, famous monument or readable name in the pictures: they must be replaced by invented ones. anachronismes: what is visible but does not belong to the requested period.", [jpeg(b["im"]) for b in B], FICHE_LIEU)
+    if not all(isinstance(f[k], list) for k in ("proportions", "matieres", "objets", "doit_se_voir", "protege_a_changer")) or len(f["doit_se_voir"]) < 2:
+        raise Refus("fiche de lieu incomplete")
+    f = {k: f[k] for k in CHAMPS_LIEU}
+    f["proportions"] = [p for p in f["proportions"] if isinstance(p, dict) and isinstance(p.get("metres"), (int, float)) and .02 <= p["metres"] <= 300]
+    f["couleurs_mesurees"] = couleurs([b["im"] for b in B])
+    for i, b in enumerate(B, 1):
+        r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/{i}.jpg", Body=jpeg_prive(b["im"]))
+    r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/planche.jpg", Body=jpeg_prive(planche([b["im"] for b in B], 480)))
+    r.ecrire(f"{dossier}/fiche.json", {"v": 1, "prive": True, "usage": "regarder", "id": x["id"], "demande": x["texte"], "empreinte": empreinte_lieu(x), "le": f"{datetime.date.today()}", "fiche": f,
+                                       "sources": [{"fichier": f"{i}.jpg", **{k: b[k] for k in ("page", "source", "titre", "vu", "angle", "apprend")}} for i, b in enumerate(B, 1)],
+                                       "regle": "Pour comprendre seulement : ni texture, ni toile, ni image de depart, ni publication (D-038). Ni nom, ni logo, ni oeuvre (D-002)."})
+    return f"fiche de lieu ecrite, {len(B)} photos gardees sur {len(P)}, {len({b['angle'] for b in B})} angles" + (", recherche ecourtee" if motifs else "")
+
+
+def empreinte_lieu(x: dict) -> str:
+    return hashlib.sha256(json.dumps(["lieu", 1, x["texte"], x["langue"]]).encode()).hexdigest()[:12]
+
+
+def lieu(x: dict) -> dict:
+    i, t, g = str(x.get("id", "")), re.sub(r"\s+", " ", str(x.get("texte", ""))).strip(), str(x.get("langue") or "en")
+    if not re.fullmatch(r"[a-z0-9_]{2,40}", i) or not 10 <= len(t) <= 400 or not re.fullmatch(r"[a-z]{2}(-[a-z]{2})?", g):
+        raise Refus("lieu mal decrit : id, texte de 10 a 400 lettres, langue sur deux lettres")
+    return {"id": i, "genre": "lieu", "texte": t, "langue": g}
+
+
+def comparer(r: Reserve, ident: str, rendus: list) -> dict:
+    """Le rendu a cote des photos : ce qui manque pour y croire. rendus : octets JPEG (face, biais). Rend {note, reconnaissable, ecarts, copie_reconnaissable}."""
+    if not re.fullmatch(r"[a-z0-9_]{2,40}", ident):
+        raise Refus("identifiant refuse")
+    d = r.lire(f"regarder/{ident}/fiche.json", None)
+    if not d:
+        raise Refus("pas de fiche pour ce lieu")
+    p = r.c.get_object(Bucket=BUCKET, Key=f"magasin/regarder/{ident}/planche.jpg")["Body"].read()
+    return questionner(f"Picture 1 is a contact sheet of real photographs. The next ones are our own 3D set for: \"{d['demande']}\". The set is empty in the middle on purpose: actors come later. It must feel as true as the photographs without copying any precise building.\n"
+                       f"It must show: {json.dumps(d['fiche']['doit_se_voir'], ensure_ascii=False)[:600]}.\nnote: 0 to 10. reconnaissable: is the kind of place obvious in one second? ecarts: up to eight differences that matter, most visible first, each one concrete and fixable (what, where, what it should be: size, material, colour, wear, missing object, light). "
+                       "copie_reconnaissable: true if the set reproduces one precise real building, sign or artwork.", [p] + list(rendus)[:3], ECARTS)
+
+
 def main() -> int:
     nom = os.environ.get("LISTE", "").strip()
     if not re.fullmatch(r"[a-z0-9_]{1,40}", nom):
@@ -404,6 +638,13 @@ def main() -> int:
     for i, x in enumerate(L):
         qui, cle = f"Element {i + 1}", f"ligne_{i + 1}"
         try:
+            if isinstance(x, dict) and x.get("genre") == "lieu":
+                qui, x = f"Lieu {i + 1}", lieu(x)
+                cle = "lieu_" + x["id"]
+                fait = r.lire(f"regarder/{x['id']}/fiche.json", None) or {}
+                note(qui, True, "deja fait" if fait.get("empreinte") == empreinte_lieu(x) else chercher_lieu(x, r))
+                refus.pop(cle, None)
+                continue
             x = completer(x if isinstance(x, dict) else {})
             cle = x["id"]
             if (r.lire(f"references/{cle}/fiche.json", None) or {}).get("empreinte") == empreinte(x):
