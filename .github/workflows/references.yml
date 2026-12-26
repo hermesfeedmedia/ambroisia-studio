@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: '3.13'
 
-      - run: pip install -q boto3 pillow
+      - run: pip install -q boto3 pillow numpy onnxruntime tokenizers
 
       - name: Chercher
         env:
