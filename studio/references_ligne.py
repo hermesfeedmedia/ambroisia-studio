@@ -4,6 +4,7 @@ Meme liste que magasin_ligne.py (magasin/listes/<nom>.json sur R2), avec en plus
 Rien de prive n'est affiche : le journal du depot est public. Licences gardees : CC0, domaine public, CC BY avec auteur et lien. Tout le reste est refuse, meme CC BY-SA.
 Un element {"id", "genre": "lieu", "texte", "langue"} prend l'autre chemin (D-038) : photos Google Images par SerpApi, rangees dans magasin/regarder/<id>/. PRIVEES : pour comprendre, jamais une texture, une toile, une image de depart de TRELLIS, ni une publication. Chaque photo porte la marque PRIVE dans son fichier ; est_privee() la reconnait meme renommee.
 Les photos servent a comprendre l'objet, jamais a le recopier : la fiche melange plusieurs vues et ne nomme aucune marque."""
+import base64
 import datetime
 import hashlib
 import html
@@ -339,11 +340,17 @@ def chercher(x: dict, r: Reserve, pannes: dict) -> str:
     try:
         return ecrire_fiche(x, r, dossier, objet, mod, photos(x, pannes, bilan), bilan)
     except Refus as e:
+        if objet:                                  # rien de libre et de juste : on regarde plus large, pour comprendre seulement
+            try:
+                return objet_regarde(x, r)
+            except Refus:
+                pass
         e.bilan = bilan                            # pour savoir si c'est la recherche ou le tri qui a manque
         raise
 
 
-def ecrire_fiche(x: dict, r: Reserve, dossier: str, objet: bool, mod, P: list, bilan: dict) -> str:
+def ecrire_fiche(x: dict, r: Reserve, dossier: str, objet: bool, mod, P: list, bilan: dict, enc=None) -> str:
+    enc = enc or jpeg                              # jpeg_prive pour l'etagere regarder/
     if not P and not mod:
         raise Refus("aucune image libre trouvee")
     V = P + ([mod] if mod else [])
@@ -377,9 +384,9 @@ def ecrire_fiche(x: dict, r: Reserve, dossier: str, objet: bool, mod, P: list, b
         except (Arret, Refus, KeyError, IndexError, TypeError, ValueError) as e:
             mod["motif"] = f"non rapporte : {type(e).__name__}"
     for i, b in enumerate(B, 1):
-        r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/{i}.jpg", Body=jpeg(b["im"]))
-    r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/planche.jpg", Body=jpeg(planche(ims, 480)))
-    sans = lambda p: {k: v for k, v in p.items() if k not in ("im", "vignette", "url")}
+        r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/{i}.jpg", Body=enc(b["im"]))
+    r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/planche.jpg", Body=enc(planche(ims, 480)))
+    sans = lambda p: {k: v for k, v in p.items() if k not in ("im", "vignette", "url", "vecteur")}
     r.ecrire(f"{dossier}/fiche.json", {"v": 1, "id": x["id"], "demande": x["texte"], "empreinte": empreinte(x), "le": f"{datetime.date.today()}", "fiche": f, "recolte": bilan, "modele": sans(mod) if garde else None,
                                        "sources": [{"fichier": f"{i}.jpg", **sans(b)} for i, b in enumerate(B, 1)], "regle": "S'inspirer de plusieurs vues, ne recopier aucune photo ; ni marque ni ecrit (D-002)."})
     return f"fiche ecrite, fiabilite {f['fiabilite']}, {len(B)} photos gardees sur {len(P)}, modele 3D libre : {'oui' if garde and 'fichier' in mod else 'non'}"
@@ -497,6 +504,224 @@ def couleurs(ims: list, n: int = 6) -> list:
     return [{"couleur": "#%02x%02x%02x" % tuple(p[3 * k:3 * k + 3]), "part": round(c / t, 2)} for c, k in sorted(q.getcolors(), reverse=True)]
 
 
+# ---- le moteur maison : des sources libres d'acces, un tri qui compare texte et image, une bibliotheque a nous (D-042). SerpApi n'est qu'un appoint
+MODES = ("maison", "serpapi", "tout")
+OPENVERSE_MAX = 4            # sans compte, ce service accepte peu d'appels : on reste loin de sa limite, et on ne pagine jamais
+
+
+def _photo(service, url, page, titre, auteur, lic, l=1000, h=1000):
+    return {"service": service, "url": url or "", "page": page or "", "titre": brut(titre), "source": service, "auteur": brut(auteur), "licence_dite": brut(lic), "l": int(l or 0), "h": int(h or 0)}
+
+
+def _commons(q: dict) -> list:
+    r = lire("https://commons.wikimedia.org/w/api.php", action="query", format="json", prop="imageinfo", iiprop="url|size|mime|extmetadata", iiurlwidth=1280, **q)
+    L = []
+    for p in sorted((r.get("query") or {}).get("pages", {}).values(), key=lambda p: p.get("index", 99)):
+        i = (p.get("imageinfo") or [{}])[0]
+        m = {k: brut(v.get("value")) for k, v in (i.get("extmetadata") or {}).items() if isinstance(v, dict)}
+        if i.get("mime") in ("image/jpeg", "image/png"):
+            L.append(_photo("Wikimedia Commons", i.get("thumburl") or i.get("url"), i.get("descriptionurl"), str(p.get("title", "")).removeprefix("File:"), m.get("Artist"), m.get("LicenseShortName"), i.get("width"), i.get("height")))
+    return L
+
+
+def s_commons(mots, x, etat):
+    return _commons({"generator": "search", "gsrsearch": mots + " filetype:bitmap", "gsrnamespace": 6, "gsrlimit": 30})
+
+
+def s_commons_autour(mots, x, etat):
+    """Photos prises a cet endroit : seulement si le lieu a des coordonnees, une fois par lieu."""
+    if not x.get("coordonnees") or etat.get("autour"):
+        return []
+    etat["autour"] = True
+    return _commons({"generator": "geosearch", "ggscoord": "%f|%f" % tuple(x["coordonnees"]), "ggsradius": 800, "ggsnamespace": 6, "ggslimit": 40})
+
+
+def s_openverse(mots, x, etat):
+    if etat.get("openverse", 0) >= OPENVERSE_MAX:
+        return []
+    etat["openverse"] = etat.get("openverse", 0) + 1
+    return [_photo("Openverse", p.get("url"), p.get("foreign_landing_url"), p.get("title"), p.get("creator"), f"{p.get('license')} {p.get('license_version') or ''}", p.get("width") or 1000, p.get("height") or 1000)
+            for p in lire("https://api.openverse.org/v1/images/", q=mots, page_size=20, mature="false").get("results", [])]
+
+
+def s_congres(mots, x, etat):
+    """Bibliotheque du Congres : la meilleure source pour les epoques anciennes."""
+    L = []
+    for p in lire("https://www.loc.gov/photos/", q=mots, fo="json", c=20).get("results", []):
+        u = [k for k in p.get("image_url") or [] if isinstance(k, str) and re.search(r"\.jpe?g", k)]
+        if u:
+            L.append(_photo("Library of Congress", ("https:" + u[-1] if u[-1].startswith("//") else u[-1]).split("#")[0], p.get("url") or p.get("id"), p.get("title"), ", ".join(map(str, p.get("contributor") or [])), "a verifier, regard seulement"))
+    return L
+
+
+def s_europeana(mots, x, etat):
+    """Facultative : seulement si LH a cree une cle gratuite, EUROPEANA_API_KEY."""
+    c = os.environ.get("EUROPEANA_API_KEY", "").strip()
+    if not c:
+        return []
+    q = urllib.request.Request("https://api.europeana.eu/record/v2/search.json?" + urllib.parse.urlencode({"query": mots, "qf": "TYPE:IMAGE", "media": "true", "rows": 24, "profile": "rich"}), headers={"X-Api-Key": c, "User-Agent": AGENT})
+    try:
+        with urllib.request.urlopen(q, timeout=40) as f:
+            d = json.loads(f.read(4_000_000))
+    except (OSError, ValueError):
+        raise Arret("Europeana muette") from None
+    un = lambda v: (v or [""])[0]
+    return [_photo("Europeana", un(p.get("edmIsShownBy")), p.get("guid"), un(p.get("title")), un(p.get("dcCreator")), un(p.get("rights"))) for p in d.get("items", []) if p.get("edmIsShownBy")]
+
+
+SOURCES = {"commons": s_commons, "commons_autour": s_commons_autour, "openverse": s_openverse, "congres": s_congres, "europeana": s_europeana}
+
+
+class Oeil:
+    """CLIP ViT-B/32 (OpenAI, licence MIT), version ONNX legere, sans carte graphique. S'il manque, on compare les mots : moins bon, jamais bloquant."""
+    BASE = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/"
+
+    def __init__(s, dossier=None):
+        s.pret, s.motif = False, ""
+        try:
+            import numpy
+            import onnxruntime
+            from tokenizers import Tokenizer
+            d = dossier or os.path.join(tempfile.gettempdir(), "clip_b32")
+            os.makedirs(d, exist_ok=True)
+            for f, a in (("tokenizer.json", "tokenizer.json"), ("texte.onnx", "onnx/text_model_quantized.onnx"), ("image.onnx", "onnx/vision_model_quantized.onnx")):
+                p = os.path.join(d, f)
+                if not os.path.exists(p):
+                    b = ouvrir(s.BASE + a, 200_000_000)
+                    with open(p + ".tmp", "wb") as h:
+                        h.write(b)
+                    os.replace(p + ".tmp", p)
+            s.np, s.t = numpy, Tokenizer.from_file(os.path.join(d, "tokenizer.json"))
+            s.t.enable_truncation(77)
+            s.t.enable_padding(length=77, pad_id=49407)
+            s.mt, s.mi = (onnxruntime.InferenceSession(os.path.join(d, f), providers=["CPUExecutionProvider"]) for f in ("texte.onnx", "image.onnx"))
+            s.pret = True
+        except Exception as e:                     # tri facultatif : aucune panne ici ne doit arreter la recherche
+            s.motif = type(e).__name__
+
+    def _un(s, m, entree):
+        noms = {e.name for e in m.get_inputs()}
+        S = [o.name for o in m.get_outputs()]
+        v = m.run([next((n for n in S if "embeds" in n), S[0])], {k: w for k, w in entree.items() if k in noms})[0]
+        return v / s.np.linalg.norm(v, axis=1, keepdims=True)
+
+    def textes(s, T):
+        E = s.t.encode_batch(T)
+        return s._un(s.mt, {"input_ids": s.np.array([e.ids for e in E], s.np.int64), "attention_mask": s.np.array([e.attention_mask for e in E], s.np.int64)})
+
+    def images(s, ims):
+        from PIL import Image
+        np, R = s.np, []
+        for im in ims:                             # comme a l'apprentissage : petit cote a 224, carre du milieu
+            k = 224 / min(im.size)
+            v = im.resize((max(224, round(im.width * k)), max(224, round(im.height * k))), Image.Resampling.BICUBIC)
+            x, y = (v.width - 224) // 2, (v.height - 224) // 2
+            R.append((np.asarray(v.crop((x, y, x + 224, y + 224)), np.float32) / 255 - (.48145466, .4578275, .40821073)) / (.26862954, .26130258, .27577711))
+        return np.concatenate([s._un(s.mi, {"pixel_values": np.stack(R[i:i + 16]).transpose(0, 3, 1, 2).astype(np.float32)}) for i in range(0, len(R), 16)])
+
+
+CONTRE = ["a drawing or painting", "a 3D render", "a map, a document or a page of text", "a portrait of a person", "a logo or a product on white background"]
+
+
+def trier(P: list, textes: list, oeil: Oeil) -> list:
+    """Note chaque photo : ressemblance avec la meilleure des phrases, moins ce qu'elle ne doit pas etre. Les plus proches d'abord."""
+    if not P:
+        return []
+    if oeil.pret:
+        T, C, I = oeil.textes(["a photo of " + t[:200] for t in textes]), oeil.textes(CONTRE), oeil.images([p["im"] for p in P])
+        for p, a, c, v in zip(P, (I @ T.T).max(1), (I @ C.T).max(1), I):
+            p["proche"], p["vecteur"] = round(float(a - .5 * max(0., c - .19)), 4), v
+    else:
+        q = [set(re.findall(r"[^\W\d_]{4,}", t.lower())) for t in textes]
+        for p in P:
+            m = set(re.findall(r"[^\W\d_]{4,}", p["titre"].lower()))
+            p["proche"], p["vecteur"] = round(max(len(k & m) / max(3, len(k)) for k in q), 4), None
+    return sorted(P, key=lambda p: -p["proche"])
+
+
+class Bibliotheque:
+    """Toute photo jugee utile reste, decrite et retrouvable, dans magasin/regarder/bibliotheque/. Privee, marquee. On y regarde avant de chercher ailleurs."""
+
+    def __init__(s, r: Reserve):
+        s.r, s.i = r, r.lire("regarder/bibliotheque/index.json", {"v": 1, "photos": {}})
+        if not isinstance(s.i, dict) or not isinstance(s.i.get("photos"), dict):
+            raise Arret("bibliotheque : index illisible")          # jamais reecrite par-dessus
+
+    def chercher(s, textes: list, oeil: Oeil, n: int = 12) -> list:
+        L = []
+        T = oeil.textes(["a photo of " + t[:200] for t in textes]) if oeil.pret and s.i["photos"] else None
+        for k, f in s.i["photos"].items():
+            if T is not None and f.get("vecteur"):
+                v = oeil.np.frombuffer(base64.b64decode(f["vecteur"]), oeil.np.float16).astype(oeil.np.float32)
+                note_, seuil = float((T @ v).max()), .27
+            else:
+                m = set(re.findall(r"[^\W\d_]{4,}", (f.get("vu", "") + " " + f.get("demande", "")).lower()))
+                note_, seuil = max(len(set(re.findall(r"[^\W\d_]{4,}", t.lower())) & m) / max(3, len(set(re.findall(r"[^\W\d_]{4,}", t.lower())))) for t in textes), .45
+            if note_ >= seuil:
+                L.append((note_, k, f))
+        R = []
+        for _, k, f in sorted(L, key=lambda z: -z[0])[:n]:
+            try:
+                im = reduire(s.r.c.get_object(Bucket=BUCKET, Key=f"magasin/regarder/bibliotheque/{k}.jpg")["Body"].read(), 1280)
+            except Exception:
+                continue
+            R.append({**{c: f.get(c, "") for c in ("url", "page", "titre", "source", "service", "auteur", "licence_dite")}, "im": im, "cherche": f.get("angle", "ensemble"), "bibliotheque": k})
+        return R
+
+    def garder(s, B: list, demande: str) -> int:
+        n = 0
+        for b in B:
+            if b.get("bibliotheque"):
+                continue
+            j = jpeg_prive(b["im"])
+            k = hashlib.sha256(b["url"].encode()).hexdigest()[:20]
+            if k in s.i["photos"]:
+                continue
+            s.r.c.put_object(Bucket=BUCKET, Key=f"magasin/regarder/bibliotheque/{k}.jpg", Body=j)
+            v = b.get("vecteur")
+            s.i["photos"][k] = {**{c: b.get(c, "") for c in ("url", "page", "titre", "source", "service", "auteur", "licence_dite", "vu", "angle", "apprend")}, "demande": demande[:200], "le": f"{datetime.date.today()}", "trace": f"{trace(b['im']):016x}",
+                               "vecteur": base64.b64encode(v.astype("float16").tobytes()).decode() if v is not None else ""}
+            n += 1
+        if n:
+            s.r.ecrire("regarder/bibliotheque/index.json", s.i)
+        return n
+
+
+def google(x, Q, r, motifs) -> list:
+    budget, L = Budget(r), []
+    for m, a in Q[:3]:                             # trois recherches payees par lieu au plus : 8 par jour en tout
+        try:
+            L += [{**p, "service": "Google Images", "auteur": "", "licence_dite": "protegee : regard seulement", "cherche": a} for p in google_images(m, x["langue"] if not m.isascii() else "en", r, budget)]
+        except Arret as e:
+            motifs.append(str(e)[:80])
+            break
+    return L
+
+
+def rapporter(C: list, deja: list, maxi: int) -> list:
+    """Telecharge a tour de role, une par service et par angle, sans doublon."""
+    G, P, T, vues = {}, [], [trace(p["im"]) for p in deja], {p["url"] for p in deja}
+    for p in C:
+        G.setdefault((p["service"], p["cherche"]), []).append(p)
+    while any(G.values()) and len(P) < maxi:
+        for g in G.values():
+            if not g or len(P) >= maxi:
+                continue
+            p = g.pop(0)
+            if p["url"] in vues:
+                continue
+            vues.add(p["url"])
+            try:
+                im = reduire(ouvrir(p["url"], essais=1, prudent=True), 1280)
+                t = trace(im)
+                if min(im.size) >= 400 and all((t ^ u).bit_count() > 8 for u in T):
+                    T.append(t)
+                    P.append({**p, "im": im})
+            except (Refus, Arret, ValueError):     # certains sites refusent : la suivante
+                pass
+    return P
+
+
 def requetes_lieu(x: dict) -> list:
     """3 a 5 recherches qui se completent. Le modele les ecrit ; sans lui, des modeles simples."""
     import modeles
@@ -534,28 +759,40 @@ def choisir_lieu(P: list, t: dict) -> list:
     return [{**P[n - 1], "vu": brut(V[n].get("vu")), "angle": V[n]["angle"], "apprend": brut(V[n].get("apprend"))} for n in L]
 
 
-def chercher_lieu(x: dict, r: Reserve) -> str:
-    """Photos privees et fiche d'un lieu, dans regarder/<id>/."""
-    budget, L, motifs, dossier = Budget(r), [], [], f"regarder/{x['id']}"
-    for m, a in requetes_lieu(x):
-        try:
-            L.append([{**p, "cherche": a} for p in google_images(m, x["langue"] if not m.isascii() else "en", r, budget)])
-        except Arret as e:
-            motifs.append(str(e)[:80])
-            break
-    P, T, vues = [], [], set()
-    for k in range(CANDIDATES):                    # une par requete, chacune a son tour
-        for S in L:
-            if k < len(S) and sum(p["cherche"] == S[k]["cherche"] for p in P) < PAR_REQUETE and S[k]["url"] not in vues:
-                vues.add(S[k]["url"])
+def chercher_lieu(x: dict, r: Reserve, oeil: Oeil = None) -> str:
+    """Bibliotheque d'abord, sources libres d'acces ensuite, SerpApi seulement s'il manque de bonnes photos. Fiche et photos privees dans regarder/<id>/."""
+    oeil, mode, motifs, etat, bilan = oeil or Oeil(), x.get("sources", "tout"), [], {}, {}
+    dossier = f"regarder/{x['id']}" + ("" if mode == "tout" else "__" + mode)
+    cq = "regarder/requetes/" + hashlib.sha256((x["langue"] + x["texte"]).encode()).hexdigest()[:20] + ".json"
+    Q = [tuple(q) for q in r.lire(cq, [])]         # memes recherches pour les trois jeux de photos : la comparaison est juste, et le cache evite de repayer
+    if not Q:
+        Q = requetes_lieu(x)
+        r.ecrire(cq, Q)
+    bib, C = Bibliotheque(r), []
+    phrases = [x["texte"]] + [m for m, _ in Q if m.isascii()]
+    P = bib.chercher(phrases, oeil) if mode != "serpapi" else []
+    bilan["bibliotheque"] = len(P)
+    if mode != "serpapi":
+        muets = {}
+        for m, a in Q:
+            for nom, f in SOURCES.items():
+                if muets.get(nom, 0) >= 2:
+                    continue
                 try:
-                    im = reduire(ouvrir(S[k]["url"], essais=1, prudent=True), 1280)
-                    t = trace(im)
-                    if min(im.size) >= 400 and all((t ^ u).bit_count() > 8 for u in T):
-                        T.append(t)
-                        P.append({**S[k], "im": im})
-                except (Refus, Arret, ValueError):  # certains sites refusent : la suivante
-                    pass
+                    L = [{**p, "cherche": a} for p in f(m, x, etat) if ecran(p)]
+                    C += L
+                    bilan[nom] = bilan.get(nom, 0) + len(L)
+                    muets[nom] = 0
+                except (Arret, Refus, AttributeError, KeyError, TypeError, ValueError) as e:
+                    muets[nom] = muets.get(nom, 0) + 1
+                    if muets[nom] == 2:
+                        motifs.append(f"{nom} muette ({type(e).__name__})")
+        P = trier(P + rapporter(C, P, 70), phrases, oeil)
+    bonnes = sum(p["proche"] >= (.25 if oeil.pret else .5) for p in P)
+    if mode == "serpapi" or (mode == "tout" and bonnes < 12):
+        N = rapporter(google(x, Q, r, motifs), P, 35)
+        bilan["google_images"] = len(N)
+        P = trier(P + N, phrases, oeil)
     if not P:
         raise (Arret(motifs[0]) if motifs else Refus("aucune photo exploitable"))
     P = P[:30]
@@ -576,26 +813,48 @@ def chercher_lieu(x: dict, r: Reserve) -> str:
     for i, b in enumerate(B, 1):
         r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/{i}.jpg", Body=jpeg_prive(b["im"]))
     r.c.put_object(Bucket=BUCKET, Key=f"magasin/{dossier}/planche.jpg", Body=jpeg_prive(planche([b["im"] for b in B], 480)))
-    r.ecrire(f"{dossier}/fiche.json", {"v": 1, "prive": True, "usage": "regarder", "id": x["id"], "demande": x["texte"], "empreinte": empreinte_lieu(x), "le": f"{datetime.date.today()}", "fiche": f,
-                                       "sources": [{"fichier": f"{i}.jpg", **{k: b[k] for k in ("page", "source", "titre", "vu", "angle", "apprend")}} for i, b in enumerate(B, 1)],
+    r.ecrire(f"{dossier}/fiche.json", {"v": 1, "prive": True, "usage": "regarder", "id": x["id"], "demande": x["texte"], "empreinte": empreinte_lieu(x), "le": f"{datetime.date.today()}", "recolte": bilan, "tri": "clip" if oeil.pret else "mots", "fiche": f,
+                                       "sources": [{"fichier": f"{i}.jpg", **{k: b[k] for k in ("page", "source", "titre", "auteur", "licence_dite", "vu", "angle", "apprend")}} for i, b in enumerate(B, 1)],
                                        "regle": "Pour comprendre seulement : ni texture, ni toile, ni image de depart, ni publication (D-038). Ni nom, ni logo, ni oeuvre (D-002)."})
-    return f"fiche de lieu ecrite, {len(B)} photos gardees sur {len(P)}, {len({b['angle'] for b in B})} angles" + (", recherche ecourtee" if motifs else "")
+    n = bib.garder(B, x["texte"])
+    return f"fiche de lieu ecrite, {len(B)} photos gardees sur {len(P)}, {len({b['angle'] for b in B})} angles, tri {'texte et image' if oeil.pret else 'par mots'}, {n} de plus en bibliotheque" + (", source manquante" if motifs else "")
+
+
+def objet_regarde(x: dict, r: Reserve, oeil: Oeil = None) -> str:
+    """Fiche d'un objet d'apres des photos privees, dans regarder/objet_<id>/. Elle sert a le construire en formes simples ; ses photos ne servent jamais a TRELLIS. Pas de SerpApi : les recherches payees restent pour les lieux."""
+    global _OEIL
+    oeil = oeil or globals().get("_OEIL") or Oeil()
+    _OEIL = oeil
+    C, etat = [], {}
+    for m in recherches(x)[:3]:
+        for f in (s_commons, s_openverse, s_congres, s_europeana):
+            try:
+                C += [{**p, "cherche": m, "licence": p["licence_dite"]} for p in f(m, x, etat) if ecran(p)]
+            except (Arret, Refus, AttributeError, KeyError, TypeError, ValueError):
+                pass
+    P = trier(rapporter(C, [], 40), [x["texte"]], oeil)[:VIGNETTES]
+    if not P:
+        raise Refus("aucune photo, meme a regarder")
+    return "a regarder seulement : " + ecrire_fiche(x, r, f"regarder/objet_{x['id']}", True, None, P, {"regard": len(P)}, jpeg_prive)
 
 
 def empreinte_lieu(x: dict) -> str:
-    return hashlib.sha256(json.dumps(["lieu", 1, x["texte"], x["langue"]]).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps(["lieu", 2, x["texte"], x["langue"], x.get("coordonnees"), x.get("sources", "tout")]).encode()).hexdigest()[:12]
 
 
 def lieu(x: dict) -> dict:
     i, t, g = str(x.get("id", "")), re.sub(r"\s+", " ", str(x.get("texte", ""))).strip(), str(x.get("langue") or "en")
     if not re.fullmatch(r"[a-z0-9_]{2,40}", i) or not 10 <= len(t) <= 400 or not re.fullmatch(r"[a-z]{2}(-[a-z]{2})?", g):
         raise Refus("lieu mal decrit : id, texte de 10 a 400 lettres, langue sur deux lettres")
-    return {"id": i, "genre": "lieu", "texte": t, "langue": g}
+    c, m = x.get("coordonnees"), x.get("sources", "tout")
+    if m not in MODES or (c is not None and not (isinstance(c, list) and len(c) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in c) and abs(c[0]) <= 90 and abs(c[1]) <= 180)):
+        raise Refus("lieu mal decrit : sources parmi maison, serpapi, tout ; coordonnees [latitude, longitude]")
+    return {"id": i, "genre": "lieu", "texte": t, "langue": g, "sources": m, **({"coordonnees": c} if c else {})}
 
 
 def comparer(r: Reserve, ident: str, rendus: list) -> dict:
     """Le rendu a cote des photos : ce qui manque pour y croire. rendus : octets JPEG (face, biais). Rend {note, reconnaissable, ecarts, copie_reconnaissable}."""
-    if not re.fullmatch(r"[a-z0-9_]{2,40}", ident):
+    if not re.fullmatch(r"[a-z0-9_]{2,60}", ident):
         raise Refus("identifiant refuse")
     d = r.lire(f"regarder/{ident}/fiche.json", None)
     if not d:
@@ -641,13 +900,13 @@ def main() -> int:
             if isinstance(x, dict) and x.get("genre") == "lieu":
                 qui, x = f"Lieu {i + 1}", lieu(x)
                 cle = "lieu_" + x["id"]
-                fait = r.lire(f"regarder/{x['id']}/fiche.json", None) or {}
+                fait = r.lire(f"regarder/{x['id']}" + ("" if x["sources"] == "tout" else "__" + x["sources"]) + "/fiche.json", None) or {}
                 note(qui, True, "deja fait" if fait.get("empreinte") == empreinte_lieu(x) else chercher_lieu(x, r))
                 refus.pop(cle, None)
                 continue
             x = completer(x if isinstance(x, dict) else {})
             cle = x["id"]
-            if (r.lire(f"references/{cle}/fiche.json", None) or {}).get("empreinte") == empreinte(x):
+            if any((r.lire(f"{d}{cle}/fiche.json", None) or {}).get("empreinte") == empreinte(x) for d in ("references/", "regarder/objet_")):
                 note(qui, True, "deja fait")
                 continue
             note(qui, True, chercher(x, r, services))
