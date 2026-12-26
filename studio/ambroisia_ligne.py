@@ -13,6 +13,11 @@ from gag import client_r2
 PAR_LOT = 12
 
 
+def propre(t: str) -> str:
+    """Un journal sans adresse signee ni jeton."""
+    return re.sub(r"https?://[^\s\"'\\]+", "<adresse>", t)
+
+
 def main() -> int:
     m = manque("CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "KAGGLE_USERNAME", "KAGGLE_API_TOKEN")
     if m:
@@ -40,9 +45,22 @@ def main() -> int:
             return 0 if "erreur" not in r else 1
     moi, nom = os.environ["KAGGLE_USERNAME"].strip(), "hermes-ambroisia-" + mode
     c, etat = commande("kaggle", "kernels", "status", f"{moi}/{nom}")
+    vieux = int(mode == "essai")                  # l'essai du 26/12 est parti avant que la trace envoi.json existe
     if c == 0 and re.search("running|queued", etat.lower()):
+        c3.put_object(Bucket=BUCKET, Key=base + "etat.json", Body=json.dumps({"etat": "en cours", "kaggle": propre(etat)}).encode())
         note("Ambroisia", True, "calcul deja en cours sur Kaggle")
         return 0
+    if c == 0 and c3.list_objects_v2(Bucket=BUCKET, Prefix=base + "envoi.json").get("KeyCount", 0) + vieux and os.environ.get("RELANCER", "") != "true":
+        s = tempfile.mkdtemp()                     # fini sans bilan : on range le journal de Kaggle dans R2 prive et on ne recommence pas
+        c, t = commande("kaggle", "kernels", "output", f"{moi}/{nom}", "-p", s, limite=300)
+        L = {}
+        for x in sorted(os.listdir(s)):
+            if x.endswith((".log", ".json")):
+                with open(os.path.join(s, x), encoding="utf-8", errors="replace") as h:
+                    L[x] = propre(h.read())[-12000:]
+        c3.put_object(Bucket=BUCKET, Key=base + "etat.json", Body=json.dumps({"etat": "fini sans bilan", "kaggle": propre(etat), "sortie": propre(t)[-1500:], "journaux": L}, ensure_ascii=False, indent=1).encode())
+        note("Ambroisia", False, "fini sans bilan sur Kaggle ; journal range dans R2 prive")
+        return 1
     images = sum(int(p["a"]) - int(p["de"]) + 1 for p in o["reglages"])
     signer = lambda quoi, cle: c3.generate_presigned_url(quoi, Params={"Bucket": BUCKET, "Key": cle}, ExpiresIn=86400)
     ordre = {**{k: o[k] for k in ("episode", "reglages", "largeur", "echantillons", "heures_max")}, "id": ident, "par_lot": PAR_LOT,
@@ -56,6 +74,7 @@ def main() -> int:
                    "enable_gpu": "true", "enable_internet": "true", "machine_shape": "NvidiaTeslaT4", "dataset_sources": [], "competition_sources": [], "kernel_sources": []}, h)
     c, t = commande("kaggle", "kernels", "push", "-p", d)
     ok = not c and "error" not in t.lower()
+    c3.put_object(Bucket=BUCKET, Key=base + ("envoi.json" if ok else "refus.json"), Body=json.dumps({"reponse": propre(t)[-1500:]}).encode())
     note("Ambroisia", ok, f"{mode} envoye a Kaggle, {images} images au plus" if ok else "envoi refuse par Kaggle")
     return 0 if ok else 1
 
