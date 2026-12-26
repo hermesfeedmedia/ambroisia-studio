@@ -1,6 +1,7 @@
 """Ecrit un gag tout seul puis lance son calcul : anecdote (R2) -> Gemini et Groq -> fiche -> brouillon -> Kaggle -> video haute definition sur R2.
 NOM=jaws python studio/auteur_ligne.py      L'anecdote est dans gags/anecdotes/<nom>.json sur R2. Rien de prive n'est affiche.
 NOM=manuel : pas de gag, seulement l'essai du manuel (cuisine.py) sur un petit modele ; bilan dans auteur/manuel/ sur R2.
+       Si gags/episode/ existe, NOM=manuel lance la chaine d'episode (dossier, moment drole, script et gag ensemble) sur les trois histoires de histoires.json ; resultats dans auteur/episodes/.
 NOM=dix : les dix anecdotes de gags/anecdotes a la suite, chaque gag entre en memoire (019-D) ; bilan dans auteur/dix/."""
 import glob
 import json
@@ -43,6 +44,25 @@ def essai_manuel(c3, d: str, mode: str = "manuel") -> int:
     return p.returncode or int(not faits)
 
 
+def essai_episodes(c3, d: str) -> int:
+    """Trois histoires tirees au sort, ecrites par les grands Gemini gratuits. Un passage reprend ce que le precedent a laisse. Aucun rendu, rien de publie."""
+    e, t, pre = os.path.join(d, "episode"), os.path.join(d, "travail_episodes"), "auteur/episodes/"
+    os.makedirs(t)
+    for o in c3.list_objects_v2(Bucket=BUCKET, Prefix=pre).get("Contents", []):
+        n = o["Key"][len(pre):]
+        if n == "reserve.json" or n.endswith(("/etat.json", "/paquet.json")):
+            os.makedirs(os.path.dirname(os.path.join(t, n)), exist_ok=True)
+            c3.download_file(BUCKET, o["Key"], os.path.join(t, n))
+    p = subprocess.run([sys.executable, os.path.join(e, "chaine_episode.py"), t], cwd=e, capture_output=True, text=True, errors="replace")
+    for racine, _, fs in os.walk(t):
+        for f in fs:
+            q = os.path.join(racine, f)
+            c3.upload_file(q, BUCKET, pre + os.path.relpath(q, t).replace(os.sep, "/"))
+    n = len(glob.glob(os.path.join(t, "*", "paquet.json")))
+    note("Episodes", p.returncode == 0, f"{n} histoire(s) finie(s) ; bilan : {pre}bilan.md" if not p.returncode else "panne : " + " ".join(p.stderr[-300:].replace("|", "/").split()))
+    return p.returncode
+
+
 def main() -> int:
     nom = os.environ.get("NOM", "").strip()
     if not re.fullmatch(r"[a-z0-9_]{1,40}", nom):
@@ -59,6 +79,8 @@ def main() -> int:
             q = os.path.join(d, n)
             os.makedirs(os.path.dirname(q), exist_ok=True)
             c3.download_file(BUCKET, o["Key"], q)
+    if nom == "manuel" and os.path.exists(os.path.join(d, "episode", "chaine_episode.py")):
+        return essai_episodes(c3, d)
     if nom in ("manuel", "dix"):
         return essai_manuel(c3, d, nom)
     an = os.path.join(d, "anecdotes", nom + ".json")
