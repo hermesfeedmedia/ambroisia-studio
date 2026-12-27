@@ -148,6 +148,9 @@ def alleger(d: str, x: dict, glb: str) -> tuple:
     dem, sortie = os.path.join(d, "demande.json"), os.path.join(d, "sortie")
     y = {k: x[k] for k in ("id", "nature", "place", "role", "hauteur")}
     y.update(nom_en=x["texte"][:120], mots_en=x["mots_en"], source=glb, origine="flux+trellis", licence="interne", cap_a_verifier=True, **({"feuillage": True} if x.get("feuillage") else {}))
+    im = os.path.join(d, "images", x["id"] + ".jpg")  # posee par l'appelant : sert seulement a juger les couleurs
+    if os.path.exists(im):
+        y["image"] = im
     with open(dem, "w", encoding="utf-8") as f:
         json.dump({"objets": [y]}, f)
     p = subprocess.run([sys.executable, os.path.join(d, "outils", "fabriquer.py"), "--demandes", dem, "--sortie", sortie, "--refaire", x["id"]], capture_output=True, text=True, errors="replace")
@@ -246,6 +249,32 @@ def dessiner(x: dict, r: Reserve) -> tuple:
     raise SansImage(f"{IMAGES} images refusees, la derniere : {dernier}")
 
 
+def images_seules(L: list, r: Reserve) -> int:
+    """Liste nommee images_... : dessine et fait regarder les images de reference, puis s'arrete. Ni carte graphique ni Modal. Elles vont dans magasin/images/, d'ou part la 3D sur Kaggle."""
+    la, pannes = set(r.liste("images/")), 0
+    for i, x in enumerate(L):
+        qui = f"Image {i + 1}"
+        try:
+            x = completer(x) if isinstance(x, dict) else completer({})
+            if x["genre"] != "objet":
+                raise Refus("cette liste ne sert qu'aux objets")
+            if f"images/{x['id']}.jpg" in la:
+                note(qui, True, "deja dessinee")
+                continue
+            im, k = dessiner(x, r)
+            r.c.put_object(Bucket=BUCKET, Key=f"magasin/images/{x['id']}.jpg", Body=im)
+            note(qui, True, f"acceptee, essai {k}")
+        except Refus as e:
+            note(qui, True, f"ecartee : {e}")
+        except Arret as e:
+            pannes += 1
+            note(qui, False, str(e))
+        except Exception as e:                    # une surprise sur une image n'emporte pas les autres
+            pannes += 1
+            note(qui, False, type(e).__name__)
+    return 1 if pannes else 0
+
+
 def compter(compte: dict, qui: str, secondes: float, fin: str, details: dict) -> None:
     """Le total du mois, et une ligne par calcul : c'est elle qui dira le vrai cout, avec la carte employee."""
     compte["secondes"] = round(compte.get("secondes", 0.) + secondes, 1)
@@ -310,7 +339,7 @@ def main() -> int:
     if not re.fullmatch(r"[a-z0-9_]{1,40}", nom):
         note("Magasin", False, "nom de liste non reconnu")
         return 1
-    m = manque("CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", *(() if nom == "installer" else ("CLOUDFLARE_AI_TOKEN", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")))
+    m = manque("CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", *(() if nom == "installer" else ("CLOUDFLARE_AI_TOKEN",) if nom.startswith("images_") else ("CLOUDFLARE_AI_TOKEN", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")))
     if nom != "installer" and len(manque("GEMINI_API_KEY", "GROQ_API_KEY")) == 2:
         m.append("GEMINI_API_KEY ou GROQ_API_KEY")
     if m:
@@ -338,6 +367,8 @@ def main() -> int:
             return 1
         r.c.download_file(BUCKET, "magasin/trellis2_modal.py", os.path.join(d, "trellis2_modal.py"))
         sys.path.insert(0, os.path.join(d, "outils"))
+        if nom.startswith("images_"):
+            return images_seules(L, r)
         dep = r.lire("depenses.json", {})
         refus = r.lire("refus.json", {})
     except Arret as e:
