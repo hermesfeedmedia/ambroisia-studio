@@ -1,0 +1,50 @@
+name: Trellis
+on:
+  workflow_dispatch:
+    inputs:
+      liste:
+        required: true
+        type: string
+      relancer:
+        type: boolean
+        default: false
+  push:
+    paths: [lancer/trellis.txt]
+permissions:
+  contents: read
+concurrency:
+  group: magasin
+  cancel-in-progress: false
+jobs:
+  objets:
+    concurrency:
+      group: ambroisia
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13.12'
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxrender1 libxi6 libxkbcommon0 libsm6 libice6 libgl1 libegl1 libxxf86vm1 libxfixes3
+          pip install -q boto3==1.45.8 kaggle==2.2.6 kagglesdk==0.1.40 pillow==11.3.0 bpy==5.3.1 fast-simplification==0.2.0 xatlas==0.0.11 scipy==1.16.3 opencv-python-headless==4.12.0.88
+      - name: Objets sur carte gratuite
+        env:
+          LISTE: ${{ inputs.liste }}
+          RELANCER: ${{ inputs.relancer }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          if [ -z "$LISTE" ]; then read -r LISTE _ < lancer/trellis.txt; fi
+          export LISTE
+          python studio/trellis_kaggle/ligne.py
