@@ -1,0 +1,58 @@
+name: Scenes
+on:
+  workflow_dispatch:
+    inputs:
+      relancer:
+        type: boolean
+        default: false
+  push:
+    paths: [lancer/scenes.txt]
+permissions:
+  contents: read
+concurrency:
+  group: magasin
+  cancel-in-progress: false
+jobs:
+  scenes:
+    concurrency:
+      group: ambroisia
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13.12'
+      - run: |
+          pip install -q boto3==1.45.8 kaggle==2.2.6 kagglesdk==0.1.40
+      - name: Calcul prive
+        env:
+          RELANCER: ${{ inputs.relancer }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          PYTHONPATH: ${{ github.workspace }}/studio
+        run: |
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          from gag import client_r2
+          from connexions import BUCKET
+          c = client_r2()
+          for nom, attendu in {
+              "preparer.py": "24eaae6ad65bd3db5f97cd35e9273714b1c2c835bbbf717b57c0bdb0e36b3ab8",
+              "scenes_ligne.py": "8b9fb6630ebf16e22b571de3131445d9b7c5d02f8794b4eecf4c63ef9e6adfc0",
+              "tache.py": "7135309efdc6bc5a1a2e6803ce40b320b2a514234f7e349786605115ce561f1f",
+          }.items():
+              data = c.get_object(Bucket=BUCKET, Key="scenes/" + nom)["Body"].read()
+              if hashlib.sha256(data).hexdigest() != attendu:
+                  raise SystemExit("Version privee incorrecte")
+              Path(nom).write_bytes(data)
+          PY
+          python scenes_ligne.py
