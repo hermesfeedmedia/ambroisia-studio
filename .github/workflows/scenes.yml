@@ -46,7 +46,7 @@ jobs:
           from connexions import BUCKET
           c = client_r2()
           for nom, attendu in {
-              "preparer.py": "24eaae6ad65bd3db5f97cd35e9273714b1c2c835bbbf717b57c0bdb0e36b3ab8",
+              "preparer.py": "b8a2bc96d0c27a0ae7942be6587f5f552d65b0914d04225a97da4dad2c8ca25b",
               "scenes_ligne.py": "8b9fb6630ebf16e22b571de3131445d9b7c5d02f8794b4eecf4c63ef9e6adfc0",
               "tache.py": "7135309efdc6bc5a1a2e6803ce40b320b2a514234f7e349786605115ce561f1f",
           }.items():

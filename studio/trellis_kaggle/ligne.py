@@ -260,7 +260,7 @@ def traiter(r, nom, dossier, relancer=False):
             r.ecrire(suivi, dict(attente=False, cles=list(manque), chemin=chemin))
         bilan = {k: v for k, v in r.lire(base + "bilan.json", {}).items()
                  if k in index["objets"] and k in [x["id"] for x in liste]}
-        for cle, (x, _) in lot.items():
+        for cle, (x, image) in lot.items():
             phase = "controle"
             recu = r.lire("trellis/" + cle + ".json", None)
             etat = dict(cle=cle, etat="absent")
@@ -269,6 +269,9 @@ def traiter(r, nom, dossier, relancer=False):
                 data = lire("trellis/" + cle + ".glb")
                 verifier(data, recu["sha256"])
                 try:
+                    # l'image de reference, a cote : couleurs et nettete comparees a elle
+                    (dossier / "images").mkdir(exist_ok=True)
+                    (dossier / "images" / (x["id"] + ".jpg")).write_bytes(image)
                     ranger(r, dossier, x, cle, data, index, prefixe)
                     etat.update(etat="range", secondes=recu["secondes"])
                 except magasin.Refus as exc:
