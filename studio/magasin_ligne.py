@@ -1,5 +1,6 @@
 """Fabrique en ligne ce qui manque au magasin, sans personne : image (FLUX) -> regard (Gemini ou Groq) -> objet 3D (TRELLIS, Modal) -> allegement et controle (fabriquer.py) -> regard -> R2.
 LISTE=cafe python studio/magasin_ligne.py
+LISTE=commande_<nom> : chaine complete sans main humaine. La liste ne contient que des noms d'objets ; chacun finit range ou refuse, avec son motif, dans magasin/commandes/<nom>.json. 3D sur Kaggle, jamais sur Modal.
 La liste est dans magasin/listes/<nom>.json sur R2 : [{"id","genre":"objet|toile","texte","hauteur","nature","place","role"}] ; nature, place et role sont facultatifs. LISTE=installer : range seulement les paquets deposes.
 Rien de prive n'est affiche : le journal du depot est public. Un refus n'est pas une panne : l'element est ecarte, avec son motif dans magasin/refus.json."""
 import base64
@@ -27,12 +28,21 @@ PLAFOND = 3            # objets 3D calcules par lancement
 PLAFOND_MOIS = 8      # par mois civil. Accord de LH du 24/12 : jamais au-dela des 30 $ gratuits de Modal, partages avec la voix. Au pire (30 min de H100) 8 calculs = 17 $, et la voix a pris 9 $ en decembre ; a relever quand le cout reel est mesure
 ESSAIS = 2             # un seul nouvel essai pour la 3D
 IMAGES = 5             # dessins tentes avant de renoncer : une image coute environ 60 unites sur 10 000 par jour
-STYLE = {"objet": ". Single object, centered, full object visible, three-quarter front view, plain light grey background, soft even studio light, realistic materials, muted natural colours, smooth unmarked surfaces.",
+TOURS = 2              # une commande redessine une fois l'objet que la 3D ou le controle a refuse
+AVANT = "Three-quarter view from slightly above, turned so that the front and one whole side are both visible: "      # en tete : place a la fin, le dessin sort de face (vu le 28/12)
+STYLE = {"objet": ". One single invented unbranded object, centered, entirely visible with a wide margin, plain light grey background, soft even studio light, realistic materials, muted natural colours, smooth unmarked surfaces.",
          "toile": ". Wide establishing view, painted film backdrop, soft focus, eye-level horizon in the middle, warm natural colours, empty deserted scenery, plain bare walls."}
+REMEDES = {"texte": " Every panel and label is completely blank.", "logo_ou_marque": " Every panel and label is completely blank, generic design.", "plusieurs_objets": " Exactly one item and nothing else in the whole picture.",
+           "objet_coupe": " Seen from further away, very wide empty margin on every side.", "piece_cassee": " Complete, solid and well built, every part firmly attached.", "mauvais_sujet": " Ordinary, typical, instantly recognisable example."}
 NATURES, PLACES, ROLES = ("siege", "table", "tenu", "porte", "vehicule", "lumiere", "decor"), ("sol", "sur", "mur", "plafond", "main", "corps", "pied"), ("heros", "meuble", "accessoire", "ornement")
 DEFAUTS = ["texte", "logo_ou_marque", "personne_reelle_ou_personnage_connu", "humain", "plusieurs_objets", "objet_coupe", "mauvais_sujet", "piece_cassee"]
-SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ce_que_je_vois", "defauts"],
-          "properties": {"ce_que_je_vois": {"type": "string"}, "defauts": {"type": "array", "items": {"type": "string", "enum": DEFAUTS}}}}
+ECRITURES = ["mot_ou_marque", "chiffre_ou_lettre_normal", "trace_illisible"]
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ce_que_je_vois", "ecritures", "choses_en_trop", "defauts"],
+          "properties": {"ce_que_je_vois": {"type": "string"},
+                         "ecritures": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["texte", "sorte", "cadre"], "properties": {
+                             "texte": {"type": "string"}, "sorte": {"type": "string", "enum": ECRITURES}, "cadre": {"type": "array", "items": {"type": "integer"}}}}},
+                         "choses_en_trop": {"type": "array", "items": {"type": "string"}},
+                         "defauts": {"type": "array", "items": {"type": "string", "enum": DEFAUTS}}}}
 
 
 class Refus(Exception):
@@ -51,13 +61,13 @@ class AvantCarte(Arret):
     """La 3D s'est arretee avant tout calcul : rien n'a ete depense."""
 
 
-def peindre(texte: str) -> bytes:
-    q = urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CLOUDFLARE_ACCOUNT_ID'].strip()}/ai/run/@cf/black-forest-labs/flux-1-schnell",
-                               json.dumps({"prompt": texte[:2000], "steps": 6}).encode(),      # Cloudflare refuse "seed" (vu le 24/12) : chaque image est differente
-                               {"Authorization": "Bearer " + os.environ["CLOUDFLARE_AI_TOKEN"].strip(), "Content-Type": "application/json"})
+def _cloudflare(modele: str, corps: bytes, sorte: str) -> bytes:
+    q = urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CLOUDFLARE_ACCOUNT_ID'].strip()}/ai/run/@cf/black-forest-labs/{modele}", corps,
+                               {"Authorization": "Bearer " + os.environ["CLOUDFLARE_AI_TOKEN"].strip(), "Content-Type": sorte})
     try:
         with urllib.request.urlopen(q, timeout=120) as r:
-            return base64.b64decode(json.load(r)["result"]["image"])
+            v = json.load(r)
+            return base64.b64decode(v.get("result", v)["image"])
     except urllib.error.HTTPError as e:
         try:                                      # le motif de Cloudflare : son numero et son texte, jamais une cle
             m = json.loads(e.read().decode("utf-8", "replace"))["errors"]
@@ -73,22 +83,85 @@ def peindre(texte: str) -> bytes:
         raise Arret(f"image : {type(e).__name__}") from None
 
 
-def regarder(image: bytes, x: dict, quoi: str) -> None:
-    """Un modele gratuit regarde. Sans regard disponible, on s'arrete : personne n'aurait verifie les logos (D-002)."""
-    import modeles
-    q = (f"You check one picture for a film prop store. Requested: \"{x['texte']}\". The picture shows {quoi}.\n"
-         "List only the defects you are sure to see, from the closed list; an empty list means the picture is good. "
-         "texte: readable letters or numbers. logo_ou_marque: a real brand sign or logo. personne_reelle_ou_personnage_connu: a real person or a known fictional character. "
-         + ("humain: any person. plusieurs_objets: more than the one requested object. objet_coupe: the object is cut by the frame. mauvais_sujet: not what was requested. piece_cassee: floating, melted or missing part."
-            if x["genre"] == "objet" else "humain: any person. mauvais_sujet: not what was requested. Do not use the other words: this is a landscape."))
+def peindre(texte: str) -> bytes:
+    return _cloudflare("flux-1-schnell", json.dumps({"prompt": texte[:2000], "steps": 6}).encode(), "application/json")      # Cloudflare refuse "seed" (vu le 24/12) : chaque image est differente
+
+
+def repeindre(image: bytes, consigne: str) -> bytes:
+    """Repart d'une image deja faite (FLUX.2 klein 4B, environ 110 unites sur 10 000 par jour) : meme objet, une seule chose changee. L'image envoyee doit tenir sous 512 pixels."""
+    import cv2
+    import numpy as np
+    im = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
+    if im is None:
+        raise Refus("image illisible")
+    k = 504 / max(im.shape[:2])
+    petite = cv2.imencode(".jpg", cv2.resize(im, None, fx=k, fy=k, interpolation=cv2.INTER_AREA), [1, 95])[1].tobytes()
+    f = "----hermes" + hashlib.sha256(petite).hexdigest()[:24]
+    corps = b"".join(f'--{f}\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n{v}\r\n'.encode() for n, v in (("prompt", consigne), ("width", 1024), ("height", 1024)))
+    corps += f'--{f}\r\nContent-Disposition: form-data; name="input_image_0"; filename="objet.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode() + petite + f"\r\n--{f}--\r\n".encode()
+    return _cloudflare("flux-2-klein-4b", corps, "multipart/form-data; boundary=" + f)
+
+
+def _voir(image: bytes):
+    """L'image en RGB, ou None si elle est illisible ou si les outils d'image manquent."""
     try:
-        r = modeles.demander("consultant", q, [image], .1, SCHEMA, niveau="petit")
+        import cv2
+        import numpy as np
+        im = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
+        return None if im is None else im[..., ::-1].copy()
+    except ImportError:
+        return None
+
+
+def _jpeg(im) -> bytes:
+    import cv2
+    return cv2.imencode(".jpg", im[..., ::-1], [1, 95])[1].tobytes()
+
+
+def regarder(image: bytes, x: dict, quoi: str) -> None:
+    """Un modele gratuit regarde. Sans regard disponible, on s'arrete : personne n'aurait verifie les logos (D-002).
+    Le modele dit ce qu'il voit ; c'est ici que l'on tranche (28/12) : les chiffres d'un cadran et les lettres d'un clavier sont normaux, un mot invente ne l'est pas ; « plusieurs objets » exige de nommer la chose en trop, sinon le detourage a le dernier mot."""
+    if x.get("image_vue") and quoi.startswith("the reference image"):          # dessin deja regarde et accepte dans la meme commande : un second avis, au hasard contraire, arreterait tout le lot
+        return
+    import modeles
+    objet = x["genre"] == "objet"
+    q = (f"You check one picture for a film prop store. Requested: \"{x['texte']}\". The picture shows {quoi}.\n"
+         "ce_que_je_vois: one factual sentence describing the picture, never a word from the lists below. "
+         "ecritures: every written mark, with its box as four integers [top, left, bottom, right] from 0 to 1000. sorte: mot_ou_marque = a word, a name, a model number or a signature written on the thing; "
+         "chiffre_ou_lettre_normal = characters that belong to the function of the object (gauge or clock dial, keyboard keys, ruler, playing card, telephone dial); trace_illisible = tiny marks nobody can read. "
+         "choses_en_trop: every thing that is not a part of the requested object nor named in the request; handles, taps, gauges, cables, a base or a keyboard named in the request are parts, not extra things. Usually empty.\n"
+         "defauts: only the defects you are sure to see, from the closed list; an empty list means the picture is good. "
+         "texte: at least one mot_ou_marque. logo_ou_marque: the logo or name of a real existing company. personne_reelle_ou_personnage_connu: a real person or a known fictional character. "
+         + ("humain: any person. plusieurs_objets: choses_en_trop is not empty, or the object appears twice. objet_coupe: the object is cut by the frame. mauvais_sujet: not what was requested. piece_cassee: floating, melted or missing part."
+            if objet else "humain: any person. mauvais_sujet: not what was requested. Do not use the other words: this is a landscape."))
+    try:
+        r = modeles.demander("auteur", q, [image], .1, SCHEMA, niveau="petit")          # Gemini d'abord : il donne les cadres. Le 28/12, l'autre repondait « texte » comme description
         d = [k for k in r["defauts"] if k in DEFAUTS]
+        ecrits = [e for e in r.get("ecritures") or [] if isinstance(e, dict)]
+        trop = [str(k)[:60] for k in r.get("choses_en_trop") or []]
     except (modeles.Panne, KeyError, TypeError, AttributeError) as e:
         raise Arret(f"aucun regard disponible ({type(e).__name__})") from None
+    if objet:
+        mots = [e for e in ecrits if e.get("sorte") == "mot_ou_marque"]
+        if mots and "texte" not in d:
+            d.append("texte")
+        elif ecrits and not mots and "texte" in d:
+            d.remove("texte")
+        if "plusieurs_objets" in d and "choses_en_trop" in r and not trop:
+            im = _voir(image)
+            try:
+                import image_reference
+                if im is not None and image_reference.un_seul(im):
+                    d.remove("plusieurs_objets")
+            except ImportError:
+                pass
+    else:
+        mots = []
     if d:
         e = Refus("vu sur l'image : " + ", ".join(d))
-        e.vu = str(r.get("ce_que_je_vois", ""))[:300]
+        e.vu = (str(r.get("ce_que_je_vois", "")) + "".join(f" | {m.get('texte')}" for m in mots) + "".join(f" | en trop : {t}" for t in trop))[:300]
+        e.defauts = d
+        e.cadres = [m["cadre"] for m in mots if isinstance(m.get("cadre"), list) and len(m["cadre"]) == 4 and all(isinstance(k, (int, float)) for k in m["cadre"])]
         raise e
 
 
@@ -146,11 +219,14 @@ def sculpter(d: str, image: str, glb: str, graine: int) -> tuple:
 def alleger(d: str, x: dict, glb: str) -> tuple:
     """Passe le modele dans la chaine du magasin, dans un autre processus. Rend (dossier de l'objet, fiche)."""
     dem, sortie = os.path.join(d, "demande.json"), os.path.join(d, "sortie")
-    y = {k: x[k] for k in ("id", "nature", "place", "role", "hauteur")}
+    y = {k: x[k] for k in ("id", "nature", "place", "role", "hauteur", "plus_grande", "nom_fr", "sauf", "triangles_min") if k in x}
     y.update(nom_en=x["texte"][:120], mots_en=x["mots_en"], source=glb, origine="flux+trellis", licence="interne", cap_a_verifier=True, **({"feuillage": True} if x.get("feuillage") else {}))
     im = os.path.join(d, "images", x["id"] + ".jpg")  # posee par l'appelant : sert seulement a juger les couleurs
     if os.path.exists(im):
         y["image"] = im
+    im = os.path.join(os.environ.get("MAGASIN_DOS") or os.path.join(d, "images_dos"), x["id"] + ".jpg")          # deuxieme dessin, vu de dos
+    if os.path.exists(im):
+        y["image_dos"] = im
     with open(dem, "w", encoding="utf-8") as f:
         json.dump({"objets": [y]}, f)
     p = subprocess.run([sys.executable, os.path.join(d, "outils", "fabriquer.py"), "--demandes", dem, "--sortie", sortie, "--refaire", x["id"]], capture_output=True, text=True, errors="replace")
@@ -162,6 +238,10 @@ def alleger(d: str, x: dict, glb: str) -> tuple:
         fiche = json.load(h)
     if fiche["controle"]["verdict"] != "accepte":
         raise Refus("controle : " + ", ".join(fiche["controle"]["motifs"]))
+    if x.get("remplace"):                             # refait un objet du magasin : la regie prendra celui-ci a sa place
+        fiche["remplace"] = x["remplace"]
+        with open(f, "w", encoding="utf-8") as h:
+            json.dump(fiche, h, ensure_ascii=False, indent=1)
     return os.path.dirname(f), fiche
 
 
@@ -221,7 +301,7 @@ def completer(x: dict) -> dict:
     x.setdefault("genre", "objet")
     if x["genre"] == "toile":
         return x
-    h = x.get("hauteur")
+    h = x.get("plus_grande", x.get("hauteur"))        # plus_grande : la plus longue dimension, pour ce qui est plat ou couche (une pince, un rouleau) ; sa hauteur, tres petite, fausserait l'echelle
     if not isinstance(h, (int, float)) or isinstance(h, bool) or not .01 <= h <= 8:
         raise Refus("hauteur absente ou impossible")
     x.setdefault("nature", "decor")
@@ -234,19 +314,227 @@ def completer(x: dict) -> dict:
 
 
 def dessiner(x: dict, r: Reserve) -> tuple:
-    """Dessine jusqu'a une image acceptee. Les refusees restent sur R2 (magasin/images_refusees/), pour voir qui se trompe : le peintre ou le regard."""
-    vus, dernier = [], None
+    """Dessine jusqu'a une image acceptee. Un mot invente s'efface au lieu de tout refaire : d'abord sur place, sinon en repeignant. Un autre defaut change la demande suivante.
+    Les refusees restent sur R2 (magasin/images_refusees/), pour voir qui se trompe : le peintre ou le regard."""
+    vus, dernier, remede = [], None, ""
+    objet = x["genre"] == "objet"
     for k in range(1, IMAGES + 1):
-        im = peindre(x["texte"] + STYLE[x["genre"]])
-        try:
-            regarder(im, x, "the freshly painted reference image")
-            return im, k
-        except Refus as e:
-            dernier = e
-            vus.append({"image": k, "motif": str(e), "vu": getattr(e, "vu", "")})
-            r.c.put_object(Bucket=BUCKET, Key=f"magasin/images_refusees/{x['id']}_{k}.jpg", Body=im)
-            r.ecrire(f"images_refusees/{x['id']}.json", vus)
+        im = peindre((AVANT if objet else "") + x["texte"] + STYLE[x["genre"]] + remede)
+        for soin in ("", "_efface", "_repeint"):
+            try:
+                regarder(im, x, "the freshly painted reference image")
+                return im, k
+            except Refus as e:
+                dernier = e
+                vus.append({"image": k, "etat": soin[1:] or "dessin", "motif": str(e), "vu": getattr(e, "vu", "")})
+                r.c.put_object(Bucket=BUCKET, Key=f"magasin/images_refusees/{x['id']}_{k}{soin}.jpg", Body=im)
+                r.ecrire(f"images_refusees/{x['id']}.json", vus)
+                d = getattr(e, "defauts", [])
+                remede = "".join(REMEDES.get(q, "") for q in d) if objet else ""
+                if not objet or d != ["texte"] or soin == "_repeint":
+                    break
+                try:
+                    im = _soigner(im, e.cadres, soin)
+                except Refus:
+                    break
     raise SansImage(f"{IMAGES} images refusees, la derniere : {dernier}")
+
+
+def _soigner(im: bytes, cadres: list, soin: str) -> bytes:
+    """Le mot s'efface dans son cadre ; s'il en reste, ou sans cadre, l'image est repeinte sans lui."""
+    a = _voir(im)
+    if a is None:
+        raise Refus("image illisible")
+    if not soin and cadres:
+        import image_reference
+        b, part = image_reference.effacer(a, cadres)
+        if part:
+            return _jpeg(b)
+    return repeindre(im, "Keep this exact object, view, shape, colours and background. Remove only the brand name and the words written on it: those surfaces become plain, blank and smooth.")
+
+
+def dessiner_dos(x: dict, im: bytes) -> tuple:
+    """Le meme objet vu de derriere, pour les faces que le premier dessin ne montre pas. Facultatif : rend (None, motif) si rien ne convient, et l'objet se fait sans."""
+    a = _voir(im)
+    if a is None:
+        return None, "image illisible"
+    import image_reference
+    motif = ""
+    for tour in range(2):
+        try:
+            b = repeindre(im, f"The exact same object ({x['texte'][:200]}) photographed from directly behind, rotated 180 degrees. We see only its plain back, never its front. "
+                          "Same shape, proportions, materials and colours, whole object visible, centered, plain light grey background, soft even studio light, no writing.")
+            q = _voir(b)
+            if q is None:
+                motif = "image illisible"
+            elif image_reference.meme_vue(a, q):
+                motif = "le dessin montre encore l'avant"
+            elif not image_reference.meme_gabarit(a, q):
+                motif = "proportions differentes"
+            else:
+                regarder(b, x, "the same object seen from behind, so its front details are normally hidden")
+                return b, ""
+        except (Refus, Arret) as e:
+            motif = str(e)
+    return None, motif
+
+
+def ranger_dos(x: dict, im: bytes, r: Reserve) -> str:
+    """Dessine le dos et le range dans magasin/images_dos/. Rend "oui", ou pourquoi il manque. Un ancien dos, fait pour un autre dessin, est neutralise."""
+    b, motif = dessiner_dos(x, im)
+    r.c.put_object(Bucket=BUCKET, Key=f"magasin/images_dos/{x['id']}.jpg", Body=b or b"")
+    return "oui" if b else motif
+
+
+# ------------------------------------------------------------------ la commande : un nom entre, un objet range sort
+FICHE = {"type": "object", "additionalProperties": False, "required": ["faisable", "motif", "texte", "mesure", "taille_min", "taille_max", "nature", "place", "feuillage"],
+         "properties": {"faisable": {"type": "boolean"}, "motif": {"type": "string"}, "texte": {"type": "string"}, "mesure": {"type": "string", "enum": ["hauteur", "plus_grande"]}, "taille_min": {"type": "number"}, "taille_max": {"type": "number"},
+                        "nature": {"type": "string", "enum": list(NATURES)}, "place": {"type": "string", "enum": list(PLACES)}, "feuillage": {"type": "boolean"}}}
+
+
+def decrire(nom: str) -> dict:
+    """D'un simple nom, en francais ou en anglais, a une fiche complete. Un modele gratuit ecrit, ce programme verifie."""
+    import modeles
+    q = (f"A film prop store receives an order: \"{nom}\" (French or English). Write its record.\n"
+         "faisable: false if it is not ONE solid object (a place, a person, an animal, a liquid, smoke, a set of loose things) or if it designates a real brand, a commercial product name or a fictional character; motif: why, in French, else empty. "
+         "texte: 15 to 45 English words describing one ordinary, invented, unbranded example: shape first, then parts, materials and colours. Only what is visible. No text, no logo, no brand, no scene, no viewpoint, no person. "
+         "If it normally carries writing, say blank. "
+         "mesure: hauteur if the object stands upright on its own (furniture, bottle, lamp), plus_grande if it is flat, lying or held (tool, plate, rope). taille_min and taille_max: usual real size in metres, of the height or of the longest dimension accordingly. "
+         "nature: siege = to sit on, table = to put things on, tenu = held in a hand, porte = worn, vehicule, lumiere = lamp, decor = everything else. "
+         "place: sol = on the floor, sur = on a table, mur, plafond, main = in a hand, corps, pied. feuillage: true only for plants.")
+    for _ in range(2):
+        try:
+            v = modeles.demander("consultant", q, [], .2, FICHE, niveau="petit")
+            if not v["faisable"]:
+                raise Refus("commande infaisable : " + re.sub(r"\s+", " ", str(v["motif"]))[:160])
+            a, b = sorted((float(v["taille_min"]), float(v["taille_max"])))
+            if not .01 <= a <= b <= 8 or b > 4 * a or not 20 <= len(str(v["texte"])) <= 400:
+                continue
+            return {"texte": re.sub(r"\s+", " ", v["texte"]).strip(), ("plus_grande" if v["mesure"] == "plus_grande" else "hauteur"): round((a * b) ** .5, 3), "nature": v["nature"], "place": v["place"], **({"feuillage": True} if v["feuillage"] else {})}
+        except modeles.Panne as e:
+            raise Arret(f"aucun modele pour ecrire la fiche ({type(e).__name__})") from None
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    raise Refus("fiche impossible a ecrire : taille ou texte incoherent, deux fois")
+
+
+def identifiant(nom: str) -> str:
+    import unicodedata
+    return re.sub("[^a-z0-9]+", "_", unicodedata.normalize("NFKD", nom.lower().replace("œ", "oe").replace("æ", "ae")).encode("ascii", "ignore").decode()).strip("_")[:36]
+
+
+def en_trellis(r: Reserve, liste: str, d: str) -> None:
+    """La 3D sur Kaggle, par le programme deja en service."""
+    import pathlib
+    import importlib
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "trellis_kaggle"))
+    importlib.import_module("ligne").traiter(r, liste, pathlib.Path(d))
+
+
+def commande(nom: str, L: list, r: Reserve, d: str) -> int:
+    """Chaque nom de la liste finit « range » ou « refuse », avec un motif. Tout est ecrit apres chaque pas dans magasin/commandes/<nom>.json : relancer la meme commande reprend ou elle en etait, sans rien refaire.
+    Code 0 : tout est tranche ; 1 : une panne de service, ou du travail restant : relancer."""
+    cle = f"commandes/{nom}.json"
+    E = r.lire(cle, None) or {"objets": {}, "lots": {}}
+    O, sauver = E["objets"], lambda: r.ecrire(cle, E)
+    index = r.lire("objets/index.json", {"v": 1, "objets": {}})["objets"]
+    pannes, depart, assez = 0, time.time(), 60. * float(os.environ.get("COMMANDE_MINUTES") or 60)          # passe ce delai, on ne lance plus de nouveau lot : la suite au prochain passage
+    os.environ["MAGASIN_DOS"] = os.path.join(d, "images_dos")
+    os.makedirs(os.environ["MAGASIN_DOS"], exist_ok=True)
+    refuser = lambda o, e: o.update(etat="refuse", motif=str(e))
+    # 1. du nom a la fiche
+    for i, brut in enumerate(L):
+        y = {"nom": brut} if isinstance(brut, str) else dict(brut) if isinstance(brut, dict) else {}
+        n = str(y.get("nom") or y.get("id") or "")
+        ident = y.get("id") or identifiant(n)
+        if ident in O and O[ident]["etat"] != "fiche a refaire":
+            continue
+        o = O[ident or f"ligne_{i + 1}"] = {"nom": n[:80], "etat": "fiche a refaire", "tour": 1}
+        try:
+            if not 2 <= len(n) <= 80 or not ident:
+                raise Refus("nom absent ou trop long")
+            ancien = index.get(ident)
+            if ancien and ancien.get("origine") not in ("programme", None):
+                o.update(etat="range", motif="deja au magasin")
+                sauver()
+                continue
+            x = {"genre": "objet", **(decrire(n) if "texte" not in y else {}), **{k: v for k, v in y.items() if k != "nom"}, "id": ident}
+            if ancien:                                # l'ancien, fait de formes simples, reste ; le neuf se range a cote et passe devant
+                x.update(id=ident[:36] + "_ref", remplace=ident)
+            completer(x)
+            o.update(etat="a dessiner", fiche=x)
+        except Refus as e:
+            refuser(o, e)
+        except Arret as e:
+            pannes += 1
+            o["motif"] = str(e)
+        sauver()
+    fini = False
+    while not (pannes or fini) and time.time() - depart < assez:
+        # 2. de la fiche au dessin, et au dessin de dos
+        for o in O.values():
+            if o["etat"] != "a dessiner":
+                continue
+            x = completer(o["fiche"])
+            try:
+                im, k = dessiner(x, r)
+                r.c.put_object(Bucket=BUCKET, Key=f"magasin/images/{x['id']}.jpg", Body=im)
+                o.update(etat="dessine", image=k, dos=ranger_dos(x, im, r))
+            except Refus as e:
+                refuser(o, e)
+            except Arret as e:
+                pannes += 1
+                o["motif"] = str(e)
+            sauver()
+        # 3. du dessin a l'objet, trois par trois
+        libres = [o for o in O.values() if o["etat"] == "dessine"]
+        for k in range(0, len(libres), PLAFOND):
+            lot = libres[k:k + PLAFOND]
+            liste = f"{nom[:30]}_{len(E['lots']) + 1}"
+            r.ecrire(f"listes/{liste}.json", [{**o["fiche"], "image_vue": True, "droits_reference": "interne", "source_reference": f"dessin maison, commande {nom}, tour {o['tour']}"} for o in lot])
+            E["lots"][liste] = [o["fiche"]["id"] for o in lot]
+            for o in lot:
+                o.update(etat="en calcul", lot=liste)
+        sauver()
+        for liste in dict.fromkeys(o["lot"] for o in O.values() if o["etat"] == "en calcul"):
+            if time.time() - depart > assez:
+                break
+            lot = [o for o in O.values() if o.get("lot") == liste and o["etat"] == "en calcul"]
+            for o in lot:
+                i = o["fiche"]["id"]
+                b = r.c.get_object(Bucket=BUCKET, Key=f"magasin/images_dos/{i}.jpg")["Body"].read() if o.get("dos") == "oui" else b""
+                p = os.path.join(os.environ["MAGASIN_DOS"], i + ".jpg")
+                if b:
+                    with open(p, "wb") as f:
+                        f.write(b)
+                elif os.path.exists(p):
+                    os.remove(p)                      # copie de travail de ce lancement, dans son dossier temporaire
+            try:
+                en_trellis(r, liste, tempfile.mkdtemp())
+            except Exception as e:                    # carte occupee, quota, coupure : le lot reste « en calcul » et reprendra
+                if "tentative terminee" not in str(e):          # sinon le calcul a deja eu lieu et n'a rien rendu : l'objet passe a un autre dessin
+                    pannes += 1
+                    for o in lot:
+                        o["motif"] = f"calcul interrompu ({type(e).__name__}) : relancer la commande"
+                    sauver()
+                    break
+            index = r.lire("objets/index.json", {"objets": {}})["objets"]
+            bilan = r.lire(f"trellis/listes/{liste}/bilan.json", {})
+            for o in lot:
+                v = bilan.get(o["fiche"]["id"], {})
+                if o["fiche"]["id"] in index:
+                    F = index[o["fiche"]["id"]]
+                    o.update(etat="range", motif="", premier_plan=(F.get("image") or {}).get("projection") == "oui" and F.get("plan") != "fond")
+                elif o["tour"] < TOURS:               # refuse par le controle ou par le regard final : un autre dessin donnera un autre objet
+                    o.update(etat="a dessiner", tour=o["tour"] + 1, motif=v.get("motif", "objet absent du retour"))
+                else:
+                    refuser(o, v.get("motif", "objet absent du retour, deux fois"))
+            sauver()
+        fini = not any(o["etat"] in ("a dessiner", "dessine", "en calcul") for o in O.values())
+    n = {e: sum(o["etat"] == e for o in O.values()) for e in ("range", "refuse")}
+    reste = len(O) - sum(n.values())
+    note("Commande", not pannes, f"{n['range']} ranges, {n['refuse']} refuses, {reste} en cours")
+    return 1 if pannes or reste else 0
 
 
 def images_seules(L: list, r: Reserve) -> int:
@@ -263,7 +551,8 @@ def images_seules(L: list, r: Reserve) -> int:
                 continue
             im, k = dessiner(x, r)
             r.c.put_object(Bucket=BUCKET, Key=f"magasin/images/{x['id']}.jpg", Body=im)
-            note(qui, True, f"acceptee, essai {k}")
+            dos = ranger_dos(x, im, r)
+            note(qui, True, f"acceptee, essai {k}, {'avec' if dos == 'oui' else 'sans'} dos")
         except Refus as e:
             note(qui, True, f"ecartee : {e}")
         except Arret as e:
@@ -339,7 +628,7 @@ def main() -> int:
     if not re.fullmatch(r"[a-z0-9_]{1,40}", nom):
         note("Magasin", False, "nom de liste non reconnu")
         return 1
-    m = manque("CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", *(() if nom == "installer" else ("CLOUDFLARE_AI_TOKEN",) if nom.startswith("images_") else ("CLOUDFLARE_AI_TOKEN", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")))
+    m = manque("CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", *(() if nom == "installer" else ("CLOUDFLARE_AI_TOKEN",) if nom.startswith("images_") else ("CLOUDFLARE_AI_TOKEN", "KAGGLE_USERNAME", "KAGGLE_API_TOKEN") if nom.startswith("commande_") else ("CLOUDFLARE_AI_TOKEN", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")))
     if nom != "installer" and len(manque("GEMINI_API_KEY", "GROQ_API_KEY")) == 2:
         m.append("GEMINI_API_KEY ou GROQ_API_KEY")
     if m:
@@ -361,14 +650,16 @@ def main() -> int:
         for k in la:
             if re.fullmatch(r"outils/[A-Za-z0-9_]+\.(py|json)", k):
                 r.c.download_file(BUCKET, "magasin/" + k, os.path.join(d, k))
-        absents = [f for f in ("fabriquer.py", "chaine.py", "mesures.py", "saisir.py", "style.json", "modeles.py", "quotas.json") if not os.path.exists(os.path.join(d, "outils", f))]
-        if absents or "trellis2_modal.py" not in la:
+        absents = [f for f in ("fabriquer.py", "chaine.py", "mesures.py", "saisir.py", "style.json", "modeles.py", "quotas.json", "netteter.py", "image_reference.py") if not os.path.exists(os.path.join(d, "outils", f))]
+        if absents or "trellis2_modal.py" not in la and not nom.startswith("commande_"):
             note("Magasin", False, "outils absents de R2 : " + ", ".join(absents + ([] if "trellis2_modal.py" in la else ["trellis2_modal.py"])))
             return 1
-        r.c.download_file(BUCKET, "magasin/trellis2_modal.py", os.path.join(d, "trellis2_modal.py"))
         sys.path.insert(0, os.path.join(d, "outils"))
         if nom.startswith("images_"):
             return images_seules(L, r)
+        if nom.startswith("commande_"):
+            return commande(nom, L, r, d)
+        r.c.download_file(BUCKET, "magasin/trellis2_modal.py", os.path.join(d, "trellis2_modal.py"))
         dep = r.lire("depenses.json", {})
         refus = r.lire("refus.json", {})
     except Arret as e:
