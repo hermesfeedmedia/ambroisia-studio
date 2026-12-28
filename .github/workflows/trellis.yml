@@ -21,7 +21,7 @@ jobs:
       group: ambroisia
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 130
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -38,6 +38,8 @@ jobs:
           LISTE: ${{ inputs.liste }}
           RELANCER: ${{ inputs.relancer }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_AI_TOKEN: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+          COMMANDE_MINUTES: "220"
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
@@ -47,4 +49,7 @@ jobs:
         run: |
           if [ -z "$LISTE" ]; then read -r LISTE _ < lancer/trellis.txt; fi
           export LISTE
-          python studio/trellis_kaggle/ligne.py
+          case "$LISTE" in
+            commande_*) python studio/magasin_ligne.py ;;
+            *) python studio/trellis_kaggle/ligne.py ;;
+          esac
