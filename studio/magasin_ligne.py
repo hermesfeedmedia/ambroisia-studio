@@ -45,6 +45,10 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ce_que_
                          "defauts": {"type": "array", "items": {"type": "string", "enum": DEFAUTS}}}}
 
 
+SCHEMA_FINI = {**SCHEMA, "required": SCHEMA["required"] + ["nom_vu", "porte_bien_son_nom"],
+               "properties": {**SCHEMA["properties"], "nom_vu": {"type": "string"}, "porte_bien_son_nom": {"type": "string", "enum": ["oui", "a_peu_pres", "non"]}}}
+
+
 class Refus(Exception):
     """L'element ne convient pas. Un autre essai peut reussir."""
 
@@ -118,6 +122,26 @@ def _jpeg(im) -> bytes:
     return cv2.imencode(".jpg", im[..., ::-1], [1, 95])[1].tobytes()
 
 
+def quatre_vues(image: bytes) -> bool:
+    """Vrai si l'image est la planche de quatre vues du magasin et que chacune ne montre qu'un seul bloc : « plusieurs objets » est alors faux (l'arrosoir du 28/12, refuse parce qu'on le voyait quatre fois)."""
+    im = _voir(image)
+    if im is None or im.shape[1] < 3 * im.shape[0]:
+        return False
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return False
+    fond, l = np.median(im[:6].reshape(-1, 3), 0), im.shape[1] // 4
+    for k in range(4):
+        g = (np.abs(im[:, k * l:(k + 1) * l].astype(int) - fond).max(-1) > 14).astype(np.uint8)
+        n, _, t, _ = cv2.connectedComponentsWithStats(cv2.dilate(g, np.ones((5, 5), np.uint8)))
+        a = np.sort(t[1:, 4])[::-1]
+        if not len(a) or a[1:].sum() > .03 * a.sum():
+            return False
+    return True
+
+
 def regarder(image: bytes, x: dict, quoi: str) -> None:
     """Un modele gratuit regarde. Sans regard disponible, on s'arrete : personne n'aurait verifie les logos (D-002).
     Le modele dit ce qu'il voit ; c'est ici que l'on tranche (28/12) : les chiffres d'un cadran et les lettres d'un clavier sont normaux, un mot invente ne l'est pas ; « plusieurs objets » exige de nommer la chose en trop, sinon le detourage a le dernier mot."""
@@ -125,6 +149,7 @@ def regarder(image: bytes, x: dict, quoi: str) -> None:
         return
     import modeles
     objet = x["genre"] == "objet"
+    fini = objet and "finished" in quoi and bool(x.get("nom_demande"))
     q = (f"You check one picture for a film prop store. Requested: \"{x['texte']}\". The picture shows {quoi}.\n"
          "ce_que_je_vois: one factual sentence describing the picture, never a word from the lists below. "
          "ecritures: every written mark, with its box as four integers [top, left, bottom, right] from 0 to 1000. sorte: mot_ou_marque = a word, a name, a model number or a signature written on the thing; "
@@ -133,9 +158,11 @@ def regarder(image: bytes, x: dict, quoi: str) -> None:
          "defauts: only the defects you are sure to see, from the closed list; an empty list means the picture is good. "
          "texte: at least one mot_ou_marque. logo_ou_marque: the logo or name of a real existing company. personne_reelle_ou_personnage_connu: a real person or a known fictional character. "
          + ("humain: any person. plusieurs_objets: choses_en_trop is not empty, or the object appears twice. objet_coupe: the object is cut by the frame. mauvais_sujet: not what was requested. piece_cassee: floating, melted or missing part."
-            if objet else "humain: any person. mauvais_sujet: not what was requested. Do not use the other words: this is a landscape."))
+            if objet else "humain: any person. mauvais_sujet: not what was requested. Do not use the other words: this is a landscape.")
+         + (f"\nThe shelf label will be \"{x['nom_demande']}\" (French or English). nom_vu: the everyday name a passer-by would give the thing in the picture, judged before reading the label. "
+            "porte_bien_son_nom: oui = the label is that everyday name; a_peu_pres = same family but one would say another word (a satchel is not a suitcase, a stool is not a chair); non = another thing." if fini else ""))
     try:
-        r = modeles.demander("auteur", q, [image], .1, SCHEMA, niveau="petit")          # Gemini d'abord : il donne les cadres. Le 28/12, l'autre repondait « texte » comme description
+        r = modeles.demander("auteur", q, [image], .1, SCHEMA_FINI if fini else SCHEMA, niveau="petit")          # Gemini d'abord : il donne les cadres. Le 28/12, l'autre repondait « texte » comme description
         d = [k for k in r["defauts"] if k in DEFAUTS]
         ecrits = [e for e in r.get("ecritures") or [] if isinstance(e, dict)]
         trop = [str(k)[:60] for k in r.get("choses_en_trop") or []]
@@ -150,6 +177,14 @@ def regarder(image: bytes, x: dict, quoi: str) -> None:
             d.append("texte")
         elif ecrits and not mots and "texte" in d:
             d.remove("texte")
+        if fini and r.get("porte_bien_son_nom") == "non" and "mauvais_sujet" not in d:
+            d.append("mauvais_sujet")
+            trop.append("on dirait : " + str(r.get("nom_vu", ""))[:50])
+        elif fini and r.get("porte_bien_son_nom") == "a_peu_pres" and os.environ.get("MAGASIN_GUIDES"):          # range, mais la commande le dit : la valise du 28/12 etait une sacoche
+            with open(os.path.join(os.environ["MAGASIN_GUIDES"], x["id"] + ".nom.txt"), "w", encoding="utf-8") as f:
+                f.write(str(r.get("nom_vu", ""))[:80])
+        if "plusieurs_objets" in d and "finished" in quoi and quatre_vues(image):
+            d.remove("plusieurs_objets")
         if "plusieurs_objets" in d and "choses_en_trop" in r and not trop:
             im = _voir(image)
             try:
@@ -413,9 +448,16 @@ def ranger_dos(x: dict, im: bytes, r: Reserve) -> str:
 
 
 # ------------------------------------------------------------------ la commande : un nom entre, un objet range sort
-FICHE = {"type": "object", "additionalProperties": False, "required": ["faisable", "motif", "texte", "mesure", "taille_min", "taille_max", "nature", "place", "feuillage"],
-         "properties": {"faisable": {"type": "boolean"}, "motif": {"type": "string"}, "texte": {"type": "string"}, "mesure": {"type": "string", "enum": ["hauteur", "plus_grande"]}, "taille_min": {"type": "number"}, "taille_max": {"type": "number"},
+FICHE = {"type": "object", "additionalProperties": False, "required": ["faisable", "motif", "texte", "mesure", "taille_min", "taille_max", "nature", "place", "feuillage", "recherche"],
+         "properties": {"recherche": {"type": "array", "items": {"type": "string"}}, "faisable": {"type": "boolean"}, "motif": {"type": "string"}, "texte": {"type": "string"}, "mesure": {"type": "string", "enum": ["hauteur", "plus_grande"]}, "taille_min": {"type": "number"}, "taille_max": {"type": "number"},
                         "nature": {"type": "string", "enum": list(NATURES)}, "place": {"type": "string", "enum": list(PLACES)}, "feuillage": {"type": "boolean"}}}
+
+
+def chercher_mots(L) -> dict:
+    """Les mots donnes aux catalogues de photos libres. Sans eux, on cherchait avec toute la description, et deux noms sur trois ne trouvaient rien (28/12)."""
+    R = [" ".join(re.findall(r"[^\W\d_][\w'-]*", str(k))[:3]).lower() for k in (L if isinstance(L, list) else [])]
+    R = list(dict.fromkeys(k for k in R if len(k) >= 3))[:3]
+    return {"recherche": R} if R else {}
 
 
 def decrire(nom: str) -> dict:
@@ -424,7 +466,8 @@ def decrire(nom: str) -> dict:
     q = (f"A film prop store receives an order: \"{nom}\" (French or English). Write its record.\n"
          "faisable: false if it is not ONE solid object (a place, a person, an animal, a liquid, smoke, a set of loose things) or if it designates a real brand, a commercial product name or a fictional character; motif: why, in French, else empty. "
          "texte: 15 to 45 English words describing one ordinary, invented, unbranded example: shape first, then parts, materials and colours. Only what is visible. No text, no logo, no brand, no scene, no viewpoint, no person. "
-         "If it normally carries writing, say blank. "
+         "If it normally carries writing, say blank. The description must fit the name and nothing else: add no accessory that would give the thing another name (a shoulder strap turns a suitcase into a satchel). "
+         "recherche: 3 searches of 2 or 3 plain English words each for a public-domain photo catalogue where every word must match: the everyday noun first, then a synonym, then the broader family. No colour, no adjective of style. "
          "mesure: hauteur if the object stands upright on its own (furniture, bottle, lamp), plus_grande if it is flat, lying or held (tool, plate, rope). taille_min and taille_max: usual real size in metres, of the height or of the longest dimension accordingly. "
          "nature: siege = to sit on, table = to put things on, tenu = held in a hand, porte = worn, vehicule, lumiere = lamp, decor = everything else. "
          "place: sol = on the floor, sur = on a table, mur, plafond, main = in a hand, corps, pied. feuillage: true only for plants.")
@@ -436,7 +479,7 @@ def decrire(nom: str) -> dict:
             a, b = sorted((float(v["taille_min"]), float(v["taille_max"])))
             if not .01 <= a <= b <= 8 or b > 4 * a or not 20 <= len(str(v["texte"])) <= 400:
                 continue
-            return {"texte": re.sub(r"\s+", " ", v["texte"]).strip(), ("plus_grande" if v["mesure"] == "plus_grande" else "hauteur"): round((a * b) ** .5, 3), "nature": v["nature"], "place": v["place"], **({"feuillage": True} if v["feuillage"] else {})}
+            return {"texte": re.sub(r"\s+", " ", v["texte"]).strip(), ("plus_grande" if v["mesure"] == "plus_grande" else "hauteur"): round((a * b) ** .5, 3), "nature": v["nature"], "place": v["place"], **({"feuillage": True} if v["feuillage"] else {}), **chercher_mots(v.get("recherche"))}
         except modeles.Panne as e:
             raise Arret(f"aucun modele pour ecrire la fiche ({type(e).__name__})") from None
         except (KeyError, TypeError, ValueError, AttributeError):
@@ -535,7 +578,7 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
                 o.update(etat="range", motif="deja au magasin")
                 sauver()
                 continue
-            x = {"genre": "objet", **(decrire(n) if "texte" not in y else {}), **{k: v for k, v in y.items() if k != "nom"}, "id": ident}
+            x = {"genre": "objet", **(decrire(n) if "texte" not in y else {}), **{k: v for k, v in y.items() if k != "nom"}, "id": ident, "nom_demande": n}
             if ancien:                                # l'ancien, fait de formes simples, reste ; le neuf se range a cote et passe devant
                 x.update(id=ident[:36] + "_ref", remplace=ident)
             completer(x)
@@ -625,6 +668,10 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
                 v = bilan.get(o["fiche"]["id"], {})
                 if o["fiche"]["id"] in index:
                     F = index[o["fiche"]["id"]]
+                    p = os.path.join(os.environ["MAGASIN_GUIDES"], o["fiche"]["id"] + ".nom.txt")
+                    if os.path.exists(p):
+                        with open(p, encoding="utf-8") as f:
+                            o["nom_plus_juste"] = f.read()
                     o.update(etat="range", motif="", premier_plan=(F.get("image") or {}).get("projection") == "oui" and F.get("plan") != "fond")
                 elif o["tour"] < TOURS:               # refuse par le controle ou par le regard final : un autre dessin donnera un autre objet
                     o.update(etat="a dessiner", tour=o["tour"] + 1, motif=v.get("motif", "objet absent du retour"))

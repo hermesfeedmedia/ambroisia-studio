@@ -46,9 +46,9 @@ jobs:
           from connexions import BUCKET
           c = client_r2()
           for nom, attendu in {
-              "preparer.py": "b8a2bc96d0c27a0ae7942be6587f5f552d65b0914d04225a97da4dad2c8ca25b",
-              "scenes_ligne.py": "8b9fb6630ebf16e22b571de3131445d9b7c5d02f8794b4eecf4c63ef9e6adfc0",
-              "tache.py": "7135309efdc6bc5a1a2e6803ce40b320b2a514234f7e349786605115ce561f1f",
+              "preparer.py": "c8246ee22964193c45eb4e9917307f95dd6ba642f11acd7b0c3699d4cd6c4c88",
+              "scenes_ligne.py": "1b8789ed5940f260a83458112df32a5d1019482e3616d23abf4b42b6d58c7e53",
+              "tache.py": "f5f279784aeeb40f6a786a2855eb6348561b59e00184cf923e8b41a5ea9beded",
           }.items():
               data = c.get_object(Bucket=BUCKET, Key="scenes/" + nom)["Body"].read()
               if hashlib.sha256(data).hexdigest() != attendu:
