@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,9 +34,10 @@ AVANT = "Three-quarter view from slightly above, turned so that the front and on
 STYLE = {"objet": ". One single invented unbranded object, centered, entirely visible with a wide margin, plain light grey background, soft even studio light, realistic materials, muted natural colours, smooth unmarked surfaces.",
          "toile": ". Wide establishing view, painted film backdrop, soft focus, eye-level horizon in the middle, warm natural colours, empty deserted scenery, plain bare walls."}
 REMEDES = {"texte": " Every panel and label is completely blank.", "logo_ou_marque": " Every panel and label is completely blank, generic design.", "plusieurs_objets": " Exactly one item and nothing else in the whole picture.",
-           "objet_coupe": " Seen from further away, very wide empty margin on every side.", "piece_cassee": " Complete, solid and well built, every part firmly attached.", "mauvais_sujet": " Ordinary, typical, instantly recognisable example."}
+           "objet_coupe": " Seen from further away, very wide empty margin on every side.", "piece_cassee": " Complete, solid and well built, every part firmly attached.", "mauvais_sujet": " Ordinary, typical, instantly recognisable example.",
+           "mauvaise_couleur": " Every part strictly in the colour given in this description, no other colour."}
 NATURES, PLACES, ROLES = ("siege", "table", "tenu", "porte", "vehicule", "lumiere", "decor"), ("sol", "sur", "mur", "plafond", "main", "corps", "pied"), ("heros", "meuble", "accessoire", "ornement")
-DEFAUTS = ["texte", "logo_ou_marque", "personne_reelle_ou_personnage_connu", "humain", "plusieurs_objets", "objet_coupe", "mauvais_sujet", "piece_cassee"]
+DEFAUTS = ["texte", "logo_ou_marque", "personne_reelle_ou_personnage_connu", "humain", "plusieurs_objets", "objet_coupe", "mauvais_sujet", "piece_cassee", "mauvaise_couleur", "raccord_de_matiere"]
 ECRITURES = ["mot_ou_marque", "chiffre_ou_lettre_normal", "trace_illisible"]
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ce_que_je_vois", "ecritures", "choses_en_trop", "defauts"],
           "properties": {"ce_que_je_vois": {"type": "string"},
@@ -237,7 +239,9 @@ def _regarder(image: bytes, x: dict, quoi: str, A: dict) -> None:
          "choses_en_trop: every thing that is not a part of the requested object nor named in the request; handles, taps, gauges, cables, a base or a keyboard named in the request are parts, not extra things. Usually empty.\n"
          "defauts: only the defects you are sure to see, from the closed list; an empty list means the picture is good. "
          "texte: at least one mot_ou_marque. logo_ou_marque: the logo or name of a real existing company. personne_reelle_ou_personnage_connu: a real person or a known fictional character. "
-         + ("humain: any person. plusieurs_objets: choses_en_trop is not empty, or the object appears twice. objet_coupe: the object is cut by the frame. mauvais_sujet: not what was requested. piece_cassee: floating, melted or missing part."
+         + ("humain: any person. plusieurs_objets: choses_en_trop is not empty, or the object appears twice. objet_coupe: the object is cut by the frame. mauvais_sujet: not what was requested. piece_cassee: floating, melted or missing part. "
+            "mauvaise_couleur: a large part named with a precise colour in the request clearly has another one (red handles requested, black handles seen); an accent or a trim in the right colour is not enough; ignore shades, lighting and small spots. "
+            + ("raccord_de_matiere: at least one view shows the object made of two different materials with a sharp border that no real object would have, for example a hairy front and a varnished back, or flat blotches of another tint like a badly glued label; normal parts in different materials, reflections and shadows do not count." if "finished" in quoi else "Never use raccord_de_matiere here.")
             if objet else "humain: any person. mauvais_sujet: not what was requested. Do not use the other words: this is a landscape.")
          + (f"\nThe shelf label will be \"{x['nom_demande']}\" (French or English). nom_vu: the everyday name a passer-by would give the thing in the picture, judged before reading the label. "
             "porte_bien_son_nom: oui = the label is that everyday name; a_peu_pres = same family but one would say another word (a satchel is not a suitcase, a stool is not a chair); non = another thing." if fini else ""))
@@ -253,7 +257,7 @@ def _regarder(image: bytes, x: dict, quoi: str, A: dict) -> None:
                 raise Arret("avis final illisible : defauts")
             if fini and r.get("porte_bien_son_nom") not in ("oui", "non", "a_peu_pres"):
                 raise Arret("avis final illisible : nom")
-        d = [k for k in r["defauts"] if k in DEFAUTS]
+        d = [k for k in r["defauts"] if k in DEFAUTS and (k != "raccord_de_matiere" or "finished" in quoi)]
         ecrits = [e for e in r.get("ecritures") or [] if isinstance(e, dict)]
         trop = [str(k)[:60] for k in r.get("choses_en_trop") or []]
     except (modeles.Panne, KeyError, TypeError, AttributeError) as e:
@@ -393,7 +397,7 @@ def alleger(d: str, x: dict, glb: str, **plus) -> tuple:
     """Passe le modele dans la chaine du magasin, dans un autre processus. Rend (dossier de l'objet, fiche)."""
     dem, sortie = os.path.join(d, "demande.json"), os.path.join(d, "sortie")
     y = {k: x[k] for k in ("id", "nature", "place", "role", "hauteur", "plus_grande", "nom_fr", "sauf", "triangles_min") if k in x}
-    y.update(nom_en=x["texte"][:120], mots_en=x["mots_en"], source=glb, origine="flux+trellis", licence="interne", cap_a_verifier=True, **({"feuillage": True} if x.get("feuillage") else {}))
+    y.update(texte=x["texte"], nom_en=x["texte"][:120], mots_en=x["mots_en"], source=glb, origine="flux+trellis", licence="interne", cap_a_verifier=True, **({"feuillage": True} if x.get("feuillage") else {}))
     y.update(plus)
     im = os.path.join(d, "images", x["id"] + ".jpg")  # posee par l'appelant : sert seulement a juger les couleurs
     if os.path.exists(im):
@@ -411,7 +415,13 @@ def alleger(d: str, x: dict, glb: str, **plus) -> tuple:
     with open(f, encoding="utf-8") as h:
         fiche = json.load(h)
     if fiche["controle"]["verdict"] != "accepte":
-        raise Refus("controle : " + ", ".join(fiche["controle"]["motifs"]))
+        m = "controle : " + ", ".join(fiche["controle"]["motifs"])
+        ou, im = os.environ.get("MAGASIN_GUIDES"), f[:-5] + ".jpg"
+        if ou and os.path.isdir(ou) and os.path.exists(im):          # refuse avant le regard : la planche se garde quand meme, pour qu'on puisse contester (la peau de banane du 28/12)
+            shutil.copy(im, os.path.join(ou, x["id"] + ".planche"))
+            with open(os.path.join(ou, x["id"] + ".avis.json"), "w", encoding="utf-8") as h:
+                json.dump({"etape": "controle, avant tout regard", "decision": "refuse", "motif": m, "mesures": {k: fiche.get(k) for k in ("teinte", "teintes", "couleurs_demandees", "forme", "image", "dims")}}, h, ensure_ascii=False)
+        raise Refus(m)
     k = {q: x[q] for q in ("remplace", "provenance") if x.get(q)}      # remplace : refait un objet du magasin, la regie prendra celui-ci a sa place. provenance : machine, modele, peintre, licence, guide (D-092), impossible a retrouver apres coup
     if k:
         fiche.update(k)
@@ -662,6 +672,20 @@ def en_trellis(r: Reserve, liste: str, d: str) -> None:
     importlib.import_module("ligne").traiter(r, liste, pathlib.Path(d))
 
 
+def mesurer_lot(r: Reserve, liste: str, t0: float) -> dict:
+    """Ou part le temps d'un lot : la file d'attente de Kaggle, la carte, puis nos controles. Le 29/12, la carte tournait 9 minutes et la file en prenait 48."""
+    m = {"lot": liste, "minutes": round((time.time() - t0) / 60, 1)}
+    try:
+        c = r.lire(f"trellis/listes/{liste}/suivi.json", {}).get("chemin")
+        k = r.lire(c + "envoi.json", {}).get("numero") if c else None
+        h = [json.loads(l)["heure"] for l in r.lire(f"{c}{k}/journal.json", {}).get("lignes", []) if l.startswith("{")] if k else []
+        if h and h[0] >= t0:
+            m.update(attente_kaggle=round((h[0] - t0) / 60, 1), carte=round((h[-1] - h[0]) / 60, 1), controles=round((time.time() - h[-1]) / 60, 1))
+    except Exception:                                 # une mesure ne doit jamais arreter la commande
+        pass
+    return m
+
+
 def journal(r: Reserve, nom: str, lot: list) -> None:
     """Range dans la commande ce que le regard final a dit de chaque objet, et la planche regardee : magasin/commandes/planches/<commande>/. Sert au suivi en production (controle 83)."""
     for o in lot:
@@ -680,7 +704,7 @@ def journal(r: Reserve, nom: str, lot: list) -> None:
 
 def commande(nom: str, L: list, r: Reserve, d: str) -> int:
     """Chaque nom de la liste finit « range » ou « refuse », avec un motif. Tout est ecrit apres chaque pas dans magasin/commandes/<nom>.json : relancer la meme commande reprend ou elle en etait, sans rien refaire.
-    Code 0 : tout est tranche ; 1 : une panne de service, ou du travail restant : relancer."""
+    Code 0 : tout est tranche ; 1 : une panne de service ; 3 : rien n'est casse, le temps prevu est ecoule, relancer pour la suite. Chaque passage laisse sa raison et ses durees dans « passages »."""
     cle = f"commandes/{nom}.json"
     E = r.lire(cle, None) or {"objets": {}, "lots": {}}
     O, sauver = E["objets"], lambda: r.ecrire(cle, E)
@@ -690,14 +714,26 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
     os.environ["MAGASIN_GUIDES"] = os.path.join(d, "guides")
     for k in ("MAGASIN_DOS", "MAGASIN_GUIDES"):
         os.makedirs(os.environ[k], exist_ok=True)
-    services = {}
+    services, temps, lots = {}, {}, []
+    compte = lambda quoi, t: temps.__setitem__(quoi, round(temps.get(quoi, 0) + time.time() - t))
     refuser = lambda o, e: o.update(etat="refuse", motif=str(e))
-    # 0. ce que quelqu'un a decide en regardant : commandes/<nom>_decisions.json, {"identifiant": "oui" ou "non"}
+    # 0. ce que quelqu'un a decide en regardant : commandes/<nom>_decisions.json, {"identifiant": "oui" ou "non"} ; chaque reponse sert une seule fois
     for i, v in (r.lire(f"commandes/{nom}_decisions.json", None) or {}).items():
-        o = O.get(i)
-        if not o or o["etat"] != "a regarder" or v not in ("oui", "non"):
+        o, dit = O.get(i), str(v)
+        v = dit[:3]                                   # « non 2 » : un second non sur le meme nom, plus tard
+        if not o or v not in ("oui", "non") or dit in o.get("decisions", []) or o["etat"] != "a regarder" and (o["etat"], v) != ("range", "non"):
             continue
-        if v == "oui":                                # le meme calcul, sans nouvelle carte : seule la question « plusieurs objets » est tranchee
+        o.setdefault("decisions", []).append(dit)
+        if o["etat"] == "range":                      # range, mais refuse par quelqu'un : il reste au magasin (objets/attente.json l'ecarte), un neuf se fait a cote sous un autre nom
+            t = o["tour"] + 1
+            o["fiche"].pop("vu_humain", None)          # l'accord valait pour l'ancien
+            o["fiche"]["id"] = f"{o['fiche']['id'][:36]}_{t}"
+            o.update(etat="a dessiner", tour=t, motif="refuse en regardant", dos=None)
+            sauver()
+            continue
+        if v == "oui" and not o.get("lot"):
+            o.update(etat="range", motif="")
+        elif v == "oui":                                # le meme calcul, sans nouvelle carte : seule la question « plusieurs objets » est tranchee
             o["fiche"]["vu_humain"] = "oui"
             L2 = r.lire(f"listes/{o['lot']}.json", [])
             r.ecrire(f"listes/{o['lot']}.json", [{**k, "vu_humain": "oui"} if k["id"] == o["fiche"]["id"] else k for k in L2])
@@ -715,6 +751,7 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
         if ident in O and O[ident]["etat"] != "fiche a refaire":
             continue
         o = O[ident or f"ligne_{i + 1}"] = {"nom": n[:80], "etat": "fiche a refaire", "tour": 1}
+        t0 = time.time()
         try:
             if not 2 <= len(n) <= 80 or not ident:
                 raise Refus("nom absent ou trop long")
@@ -733,13 +770,16 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
         except Arret as e:
             pannes += 1
             o["motif"] = str(e)
+        compte("fiches", t0)
         sauver()
     # 2. deja fait par quelqu'un, et libre ? sinon, de vraies photos pour guider le dessin
     for o in O.values():
         if o["etat"] != "a chercher":
             continue
         x = completer(o["fiche"])
+        t0 = time.time()
         F, sans = chercher_en_ligne(x, r, d, services)
+        compte("photos libres", t0)
         o["guide"] = sans or [{k: s.get(k) for k in ("page", "auteur", "licence")} for s in F["sources"]]
         o["banque"] = de_la_banque(x, F, r, d) if F else "pas de modele libre"
         if F and not o["banque"]:
@@ -755,7 +795,7 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
         for o in O.values():
             if o["etat"] != "a dessiner":
                 continue
-            x = completer(o["fiche"])
+            x, t0 = completer(o["fiche"]), time.time()
             try:
                 im, k = dessiner(x, r)
                 r.c.put_object(Bucket=BUCKET, Key=f"magasin/images/{x['id']}.jpg", Body=im)
@@ -765,6 +805,7 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
             except Arret as e:
                 pannes += 1
                 o["motif"] = str(e)
+            compte("dessins", t0)
             sauver()
         # 4. du dessin a l'objet, trois par trois
         libres = [o for o in O.values() if o["etat"] == "dessine"]
@@ -802,7 +843,9 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
                         os.remove(q)                  # l'avis du tour precedent, deja au journal
                 if not b and os.path.exists(p):
                     os.remove(p)                      # copie de travail de ce lancement, dans son dossier temporaire
+            t0 = time.time()
             try:
+                lots.append(mesurer_lot(r, liste, t0))
                 en_trellis(r, liste, tempfile.mkdtemp())
                 journal(r, nom, lot)
             except Exception as e:                    # carte occupee, quota, coupure : le lot reste « en calcul » et reprendra
@@ -813,6 +856,7 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
                         o["motif"] = f"calcul interrompu ({type(e).__name__}) : relancer la commande"
                     sauver()
                     break
+            lots[-1] = mesurer_lot(r, liste, t0)
             index = r.lire("objets/index.json", {"objets": {}})["objets"]
             bilan = r.lire(f"trellis/listes/{liste}/bilan.json", {})
             for o in lot:
@@ -834,8 +878,11 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
         fini = not any(o["etat"] in ("a chercher", "a dessiner", "dessine", "en calcul") for o in O.values())
     n = {e: sum(o["etat"] == e for o in O.values()) for e in ("range", "refuse", "a regarder")}
     reste = len(O) - sum(n.values())
-    note("Commande", not pannes, f"{n['range']} ranges, {n['refuse']} refuses, {n['a regarder']} a regarder, {reste} en cours")
-    return 1 if pannes or reste else 0
+    raison = "tout est tranche" if not reste and not pannes else "panne : " + next((str(o["motif"]) for o in O.values() if o.get("motif") and o["etat"] not in ("range", "refuse", "a regarder")), "voir les motifs") if pannes else f"temps ecoule ({(time.time() - depart) / 60:.0f} min), rien n'est casse : relancer pour les {reste} qui restent"
+    E.setdefault("passages", []).append({"debut": f"{datetime.datetime.fromtimestamp(depart, datetime.timezone.utc):%Y-%m-%d %H:%M} UTC", "minutes": round((time.time() - depart) / 60, 1), "raison": raison, "reste": reste, "secondes": temps, "lots": lots})
+    sauver()
+    note("Commande", not pannes, f"{n['range']} ranges, {n['refuse']} refuses, {n['a regarder']} a regarder, {reste} en cours ; {raison[:120]}")
+    return 1 if pannes else 3 if reste else 0
 
 
 def images_seules(L: list, r: Reserve) -> int:
