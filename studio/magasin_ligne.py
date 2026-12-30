@@ -71,7 +71,34 @@ class AvantCarte(Arret):
     """La 3D s'est arretee avant tout calcul : rien n'a ete depense."""
 
 
+# Les workflows magasin et trellis partagent le verrou GitHub "magasin".
+_budget = None
+
+
+class Budget:
+    def __init__(self, reserve):
+        self.reserve = reserve
+        self.jour = datetime.datetime.now(datetime.timezone.utc).date()
+        self.cle = f"commandes/budget/{self.jour}.json"
+
+    def reserver(self, objets=0, unites=0):
+        if datetime.datetime.now(datetime.timezone.utc).date() != self.jour:
+            raise Arret("jour UTC change, reprendre au prochain passage")
+        b = self.reserve.lire(self.cle, {"objets": 0, "unites": 0})
+        if any(type(b[k]) is not int or b[k] < 0 for k in ("objets", "unites")):
+            raise Arret("compteur invalide")
+        b = dict(objets=b["objets"] + objets, unites=b["unites"] + unites)
+        if b["objets"] > 6 or b["unites"] >= 9000:
+            raise Arret("quota du jour, reprendre demain")
+        self.reserve.ecrire(self.cle, b)  # avant appel, meme si la reponse se perd
+
+
 def _cloudflare(modele: str, corps: bytes, sorte: str) -> bytes:
+    if _budget is not None:
+        cout = {"flux-1-schnell": 100, "flux-2-klein-4b": 200}.get(modele)
+        if not cout:
+            raise Arret("peintre non budgete")
+        _budget.reserver(unites=cout)
     q = urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CLOUDFLARE_ACCOUNT_ID'].strip()}/ai/run/@cf/black-forest-labs/{modele}", corps,
                                {"Authorization": "Bearer " + os.environ["CLOUDFLARE_AI_TOKEN"].strip(), "Content-Type": sorte})
     try:
@@ -423,10 +450,12 @@ def alleger(d: str, x: dict, glb: str, **plus) -> tuple:
                 json.dump({"etape": "controle, avant tout regard", "decision": "refuse", "motif": m, "mesures": {k: fiche.get(k) for k in ("teinte", "teintes", "couleurs_demandees", "forme", "image", "dims")}}, h, ensure_ascii=False)
         raise Refus(m)
     k = {q: x[q] for q in ("remplace", "provenance") if x.get(q)}      # remplace : refait un objet du magasin, la regie prendra celui-ci a sa place. provenance : machine, modele, peintre, licence, guide (D-092), impossible a retrouver apres coup
-    if k:
-        fiche.update(k)
-        with open(f, "w", encoding="utf-8") as h:
-            json.dump(fiche, h, ensure_ascii=False, indent=1)
+    dos = (fiche.get("image") or {}).get("dos") or {}
+    k.update(etat="a_voir", dos_signale=bool(x.get("dos_signale") or
+             (x.get("provenance", {}).get("voie") != "banque" and not dos.get("vu"))))
+    fiche.update(k)
+    with open(f, "w", encoding="utf-8") as h:
+        json.dump(fiche, h, ensure_ascii=False, indent=1)
     return os.path.dirname(f), fiche
 
 
@@ -560,6 +589,8 @@ def dessiner_dos(x: dict, im: bytes) -> tuple:
                 regarder(b, x, "the same object seen from behind, so its front details are normally hidden")
                 return b, ""
         except (Refus, Arret) as e:
+            if isinstance(e, Arret) and os.environ.get("LISTE","").startswith("commande_auto_"):
+                raise
             motif = str(e)
     return None, motif
 
@@ -807,6 +838,8 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
                 o["motif"] = str(e)
             compte("dessins", t0)
             sauver()
+            if pannes and nom.startswith("commande_auto_"):
+                raise Arret("dessin interrompu, reprendre demain")
         # 4. du dessin a l'objet, trois par trois
         libres = [o for o in O.values() if o["etat"] == "dessine"]
         for k in range(0, len(libres), PLAFOND):
@@ -876,6 +909,10 @@ def commande(nom: str, L: list, r: Reserve, d: str) -> int:
                     refuser(o, v.get("motif", "objet absent du retour, deux fois"))
             sauver()
         fini = not any(o["etat"] in ("a chercher", "a dessiner", "dessine", "en calcul") for o in O.values())
+    if nom.startswith("commande_auto_"):
+        for o in O.values():
+            if o["etat"] == "range" and o.get("fiche"):
+                o.update(controle="a_voir", premier_plan=False)
     n = {e: sum(o["etat"] == e for o in O.values()) for e in ("range", "refuse", "a regarder")}
     reste = len(O) - sum(n.values())
     raison = "tout est tranche" if not reste and not pannes else "panne : " + next((str(o["motif"]) for o in O.values() if o.get("motif") and o["etat"] not in ("range", "refuse", "a regarder")), "voir les motifs") if pannes else f"temps ecoule ({(time.time() - depart) / 60:.0f} min), rien n'est casse : relancer pour les {reste} qui restent"
@@ -972,7 +1009,13 @@ def fabriquer(x: dict, d: str, r: Reserve, compte: dict, etat: dict) -> str:
 
 
 def main() -> int:
+    global _budget
+    _budget = None
     nom = os.environ.get("LISTE", "").strip()
+    if nom.startswith("commande_auto_"):
+        # Aucune cle ordinaire en secours. Comptes sans facturation uniquement.
+        for cle in ("CLOUDFLARE_AI_TOKEN", "GEMINI_API_KEY", "GROQ_API_KEY"):
+            os.environ[cle] = os.environ.get(cle + "_FREE", "")
     if not re.fullmatch(r"[a-z0-9_]{1,40}", nom):
         note("Magasin", False, "nom de liste non reconnu")
         return 1
@@ -983,6 +1026,7 @@ def main() -> int:
         note("Secrets", False, "absents : " + ", ".join(m))
         return 1
     r, d = Reserve(gag.client_r2()), tempfile.mkdtemp()
+    _budget = Budget(r)
     try:
         n = r.installer()
         if n or nom == "installer":
@@ -1006,6 +1050,10 @@ def main() -> int:
         if nom.startswith("images_"):
             return images_seules(L, r)
         if nom.startswith("commande_"):
+            if nom.startswith("commande_auto_"):
+                if not L or not all(isinstance(n,str) and n.strip() for n in L):
+                    raise Arret("liste automatique invalide")
+                _budget.reserver(objets=len(L))
             return commande(nom, L, r, d)
         r.c.download_file(BUCKET, "magasin/trellis2_modal.py", os.path.join(d, "trellis2_modal.py"))
         dep = r.lire("depenses.json", {})

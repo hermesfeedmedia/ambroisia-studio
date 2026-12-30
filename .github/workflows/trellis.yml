@@ -35,6 +35,9 @@ jobs:
           pip install -q boto3==1.45.8 kaggle==2.2.6 kagglesdk==0.1.40 pillow==11.3.0 bpy==5.3.1 fast-simplification==0.2.0 xatlas==0.0.11 scipy==1.16.3 opencv-python-headless==4.12.0.88
       - name: Objets sur carte gratuite
         env:
+          CLOUDFLARE_AI_TOKEN_FREE: ${{ secrets.CLOUDFLARE_AI_TOKEN_FREE }}
+          GEMINI_API_KEY_FREE: ${{ secrets.GEMINI_API_KEY_FREE }}
+          GROQ_API_KEY_FREE: ${{ secrets.GROQ_API_KEY_FREE }}
           LISTE: ${{ inputs.liste }}
           RELANCER: ${{ inputs.relancer }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
